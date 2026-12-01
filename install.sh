@@ -57,12 +57,16 @@ if [ ! -d "$HOME/.tmux/plugins/tpm" ]; then
 fi
 
 # Stow all packages (--adopt moves existing files into the repo)
-PACKAGES=(zsh git tmux nvim vim wezterm ghostty herdr aerospace karabiner p10k bat gh-dash zed claude-oss)
+PACKAGES=(zsh git tmux nvim vim wezterm ghostty herdr aerospace karabiner p10k bat gh-dash zed claude-oss deepseek-review)
 echo "==> Stowing packages: ${PACKAGES[*]}"
 for pkg in "${PACKAGES[@]}"; do
   echo "    Stowing $pkg..."
   stow -v --target="$HOME" "$pkg" 2>&1 | grep -v "^$" || true
 done
+
+# deepseek-review LaunchAgent: rendered and copied (not stowed); loaded only once config.local exists
+echo "==> Installing deepseek-review LaunchAgent..."
+bash "$DOTFILES_DIR/launchd/install-deepseek-review.sh" "$DOTFILES_DIR/launchd/com.shaiungar.deepseek-review.plist.in"
 
 # Install Homebrew packages
 if [ -f "$DOTFILES_DIR/Brewfile" ]; then
