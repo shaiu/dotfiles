@@ -539,6 +539,27 @@ class Cli(Base):
         self.assertEqual(self.posts(), [])
         self.assertFalse((self.statedir / "state.json").exists())
 
+    def test_dry_run_failure_prints_a_reason_on_stderr(self):
+        code, out, err = self.run_main(["review", REPO, "5", "--dry-run"])  # model queue empty: 500
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("retry_later", err)
+        self.assertIn("%s#5" % REPO, err)
+        self.assertEqual(self.posts(), [])
+        self.pr_state = "closed"
+        code, out, err = self.run_main(["review", REPO, "5", "--dry-run"])
+        self.assertEqual(out, "")
+        self.assertIn("discarded_stale", err)
+
+    def test_dry_run_json_outcomes_not_repeated_on_stderr(self):
+        self.model()
+        code, out, err = self.run_main(["review", REPO, "5", "--dry-run"])
+        self.assertEqual((code, err), (0, ""))
+        self.diff_text = ts_diff("README.md")
+        code, out, err = self.run_main(["review", REPO, "5", "--dry-run"])
+        self.assertEqual(json.loads(out)["outcome"], "nothing_reviewable")
+        self.assertEqual(err, "")
+
     def test_dry_run_ignores_prior_review(self):
         self.model()
         self.tick()

@@ -126,6 +126,8 @@ def review_body(placed: Placed, sha: str) -> str:
             "",
             "These could not be attached to a changed line:",
             "",
+            "These have no inline thread: reply to the ones listed here in a PR comment.",
+            "",
         ]
         for f in placed.off_diff:
             lines.append(

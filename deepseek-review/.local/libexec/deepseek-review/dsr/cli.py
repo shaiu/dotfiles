@@ -29,6 +29,8 @@ commands:
   review <repo> <pr> [--dry-run]  review one PR by hand
 """
 
+# Outcomes a dry run already printed as JSON (everything else needs a line on stderr).
+_DRY_JSON_KINDS = ("dry_run", "nothing_reviewable", "too_large")
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
@@ -111,6 +113,8 @@ def _review_locked(ctx: Ctx, repo: str, pr: int, dry_run: bool) -> int:
         return 1
     if not dry_run:
         print(_line(out))
+    elif out.kind not in _DRY_JSON_KINDS:
+        sys.stderr.write(_line(out) + "\n")  # e.g. retry_later: say why nothing was printed
     return 1 if out.kind == "retry_later" else 0
 
 

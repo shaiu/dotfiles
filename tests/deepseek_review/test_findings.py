@@ -96,6 +96,14 @@ class RenderTests(unittest.TestCase):
         self.assertIn("deepseek-review", body)
         self.assertIn("`src/a.ts:9` — [major] offt: offb", body)
 
+    def test_review_body_tells_where_to_reply_to_listed_findings(self):
+        off = fnd(file="src/a.ts", line=9, sev="major", title="offt", body="offb")
+        body = review_body(Placed(inline=[fnd()], off_diff=[off], minor=[]), "abc1234")
+        self.assertIn("reply to the ones listed here in a PR comment", body)
+        self.assertIn("either fix it and reply inline", body)  # the §5 sentence stays intact
+        plain = review_body(Placed(inline=[fnd()], off_diff=[], minor=[]), "abc1234")
+        self.assertNotIn("PR comment", plain)
+
     def test_review_body_singular(self):
         body = review_body(Placed(inline=[fnd()], off_diff=[], minor=[]), "abc1234")
         self.assertIn("1 must-fix finding,", body)

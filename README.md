@@ -68,12 +68,12 @@ This repo is public, so the GitHub App id lives only in `config.local`, for exam
 
 `install.sh` stows the package and renders the plist. It loads the job only when `config.local` exists. Otherwise it prints a reminder: finish setup, then run `install.sh` again.
 
-**Kill switch:** put `{"enabled": false}` in `config.local`. The next tick does nothing. Remove it (or set `true`) to turn the reviewer back on.
+**Kill switch:** put `{"enabled": false}` in `config.local`. The next tick does nothing, and the manual `review` command is blocked too. Remove it (or set `true`) to turn the reviewer back on.
 
 ```bash
-deepseek-review tick                          # review ready task PRs (what launchd runs)
-deepseek-review status                        # recent reviews and this month's cost
-deepseek-review review owner/name 42 --dry-run  # review one PR by hand, post nothing
+~/.local/libexec/deepseek-review/deepseek-review tick                          # review ready task PRs (what launchd runs)
+~/.local/libexec/deepseek-review/deepseek-review status                        # recent reviews and this month's cost
+~/.local/libexec/deepseek-review/deepseek-review review owner/name 42 --dry-run  # review one PR by hand, post nothing
 ```
 
 ## Brew Packages

@@ -14,14 +14,24 @@ LABEL=com.shaiungar.deepseek-review
 H="$T/home"; mkdir -p "$H"
 PLIST="$H/Library/LaunchAgents/$LABEL.plist"
 
-# stub launchctl: records its argv, one call per line
+# stub launchctl: records its argv, one call per line. Behaviour comes from env:
+#   STUB_PRINT_RC (default 1 = job not loaded), STUB_BOOTOUT_RC (default 0),
+#   STUB_BOOTSTRAP_FAILS (the first N bootstrap calls fail, default 0).
 cat > "$T/launchctl" <<'S'
 #!/bin/bash
 echo "$*" >> "$LAUNCHCTL_LOG"
+case "$1" in
+  print)     exit "${STUB_PRINT_RC:-1}" ;;
+  bootout)   exit "${STUB_BOOTOUT_RC:-0}" ;;
+  bootstrap) n=$(cat "$STUB_COUNT" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$STUB_COUNT"
+             [ "$n" -le "${STUB_BOOTSTRAP_FAILS:-0}" ] && exit 5; exit 0 ;;
+esac
 S
 chmod +x "$T/launchctl"
-export LAUNCHCTL_LOG="$T/launchctl.log"
-run() { HOME="$H" DSR_LAUNCHCTL="$T/launchctl" bash "$HELPER" "$TPL" 2>&1; }
+export LAUNCHCTL_LOG="$T/launchctl.log" STUB_COUNT="$T/bootstrap.count"
+run() { HOME="$H" DSR_LAUNCHCTL="$T/launchctl" DSR_RETRY_SLEEP=0 bash "$HELPER" "$TPL" 2>&1; }
+reset() { rm -f "$LAUNCHCTL_LOG" "$STUB_COUNT"; unset STUB_PRINT_RC STUB_BOOTOUT_RC STUB_BOOTSTRAP_FAILS; }
+calls() { grep -c "^$1 " "$LAUNCHCTL_LOG" 2>/dev/null || true; }
 
 # 1. install.sh stows the package
 grep -E '^PACKAGES=.*deepseek-review' "$ROOT/install.sh" >/dev/null \
@@ -60,18 +70,44 @@ echo '<!-- stale -->' >> "$PLIST"
 run >/dev/null
 grep -q stale "$PLIST" && bad "stale plist kept" "content not refreshed" || ok "changed content: plist refreshed"
 
-# 5. config.local present: bootout then bootstrap
+# 5. config.local present, plist unchanged, job not loaded: print, bootout, bootstrap (in that order)
 mkdir -p "$H/.config/deepseek-review"; echo '{"app_id": 1}' > "$H/.config/deepseek-review/config.local"
+reset
 out=$(run); rc=$?
 uid=$(id -u)
-[ $rc = 0 ] && [ "$(sed -n 1p "$LAUNCHCTL_LOG")" = "bootout gui/$uid/$LABEL" ] && [ "$(sed -n 2p "$LAUNCHCTL_LOG")" = "bootstrap gui/$uid $PLIST" ] \
-  && [ "$(wc -l < "$LAUNCHCTL_LOG" | tr -d ' ')" = 2 ] && ok "config.local present: bootout then bootstrap" || bad "launchctl calls" "rc=$rc log=$(cat "$LAUNCHCTL_LOG") out=$out"
+[ $rc = 0 ] && [ "$(sed -n 1p "$LAUNCHCTL_LOG")" = "print gui/$uid/$LABEL" ] && [ "$(sed -n 2p "$LAUNCHCTL_LOG")" = "bootout gui/$uid/$LABEL" ] \
+  && [ "$(sed -n 3p "$LAUNCHCTL_LOG")" = "bootstrap gui/$uid $PLIST" ] && [ "$(wc -l < "$LAUNCHCTL_LOG" | tr -d ' ')" = 3 ] \
+  && ok "job not loaded: print, bootout, bootstrap" || bad "launchctl calls" "rc=$rc log=$(cat "$LAUNCHCTL_LOG") out=$out"
 echo "$out" | grep -q 'not started' && bad "hint printed although configured" "$out" || ok "configured: no 'not started' hint"
+echo "$out" | grep -q "$LABEL loaded" && ok "prints 'loaded'" || bad "loaded message" "$out"
 
-# 6. failing bootout is ignored; failing bootstrap is an error
-printf '#!/bin/bash\n[ "$1" = bootout ] && exit 3; exit 0\n' > "$T/launchctl"
-run >/dev/null && ok "failing bootout is ignored" || bad "bootout failure" "helper exited non-zero"
-printf '#!/bin/bash\n[ "$1" = bootstrap ] && exit 5; exit 0\n' > "$T/launchctl"
-run >/dev/null && bad "bootstrap failure swallowed" "helper exited 0" || ok "failing bootstrap fails the install"
+# 5b. unchanged plist and job already loaded: no bootout, no bootstrap
+reset; export STUB_PRINT_RC=0
+out=$(run); rc=$?
+[ $rc = 0 ] && [ "$(calls bootout)" = 0 ] && [ "$(calls bootstrap)" = 0 ] && [ "$(calls print)" = 1 ] \
+  && ok "unchanged plist, job loaded: no reload" || bad "needless reload" "rc=$rc log=$(cat "$LAUNCHCTL_LOG") out=$out"
+
+# 5c. changed plist, job loaded: reload
+echo '<!-- stale -->' >> "$PLIST"
+reset; export STUB_PRINT_RC=0
+out=$(run); rc=$?
+[ $rc = 0 ] && [ "$(calls bootout)" = 1 ] && [ "$(calls bootstrap)" = 1 ] \
+  && ok "changed plist: bootout then bootstrap" || bad "no reload after change" "rc=$rc log=$(cat "$LAUNCHCTL_LOG") out=$out"
+
+# 6. failing bootout is ignored
+reset; export STUB_BOOTOUT_RC=3
+run >/dev/null && [ "$(calls bootstrap)" = 1 ] && ok "failing bootout is ignored" || bad "bootout failure" "helper exited non-zero"
+
+# 7. bootstrap that fails once (bootout race) is retried
+reset; export STUB_BOOTSTRAP_FAILS=1
+out=$(run); rc=$?
+[ $rc = 0 ] && [ "$(calls bootstrap)" = 2 ] && echo "$out" | grep -q "$LABEL loaded" \
+  && ok "bootstrap failing once is retried and succeeds" || bad "retry" "rc=$rc log=$(cat "$LAUNCHCTL_LOG") out=$out"
+
+# 8. bootstrap that always fails: 5 tries, then a warning and exit 0
+reset; export STUB_BOOTSTRAP_FAILS=99
+out=$(run); rc=$?
+[ $rc = 0 ] && [ "$(calls bootstrap)" = 5 ] && echo "$out" | grep -q 'warning' && ! echo "$out" | grep -q "$LABEL loaded" \
+  && ok "persistent bootstrap failure: 5 tries, warning, exit 0" || bad "final failure" "rc=$rc log=$(cat "$LAUNCHCTL_LOG") out=$out"
 
 echo; echo "$pass passed, $fail failed"; [ "$fail" = 0 ]
