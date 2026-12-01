@@ -1,0 +1,35 @@
+diff --git a/img/logo.png b/img/logo.png
+new file mode 100644
+index 0000000..e69de29
+Binary files /dev/null and b/img/logo.png differ
+diff --git a/src/old.ts b/src/new.ts
+similarity index 100%
+rename from src/old.ts
+rename to src/new.ts
+diff --git a/tools/gone.py b/tools/gone.py
+deleted file mode 100644
+index 1111111..0000000
+--- a/tools/gone.py
++++ /dev/null
+@@ -1,2 +0,0 @@
+-import os
+-print(1)
+diff --git a/src/my file.py b/src/my file.py
+index 3333333..4444444 100644
+--- a/src/my file.py	
++++ b/src/my file.py	
+@@ -1,2 +1,2 @@
+ keep
+-old
++new
+diff --git a/src/tail.js b/src/tail.js
+index 5555555..6666666 100644
+--- a/src/tail.js
++++ b/src/tail.js
+@@ -1,2 +1,3 @@
+ one
+-two
+\ No newline at end of file
++two
++three
+\ No newline at end of file

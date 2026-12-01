@@ -1,0 +1,15 @@
+diff --git a/src/a.ts b/src/a.ts
+index 1111111..2222222 100644
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -1,4 +1,5 @@
+ a
+-b
++B
++C
+ d
+ e
+@@ -10,2 +11,2 @@
+ x
+-y
++Y
