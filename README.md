@@ -26,7 +26,9 @@ cd ~/dotfiles
 | `aerospace` | AeroSpace tiling window manager |
 | `karabiner` | Karabiner-Elements keyboard remapping |
 | `p10k` | Powerlevel10k prompt theme |
-| `ssh` | SSH config (no keys) |
+| `bat` | bat theme (tokyonight_night) |
+| `gh-dash` | gh-dash PR and issue dashboard |
+| `zed` | Zed editor settings and keymap |
 
 ## Selective Install
 
@@ -43,6 +45,8 @@ Secrets and work-specific settings go in local files (gitignored):
 
 - `~/.zshrc.local` - Shell secrets, work exports, machine-specific aliases
 - `~/.gitconfig.work` - Work email (auto-included for repos under `~/git/`)
+- `~/.config/zsh/alias.d/*.alias`, `~/.config/zsh/functions/*`, `~/.config/zsh/env/**` - files not in this repo are sourced too, so work-only aliases and functions live there
+- `~/.ssh/config` - per-machine hosts, kept out of this public repo
 
 ## Brew Packages
 

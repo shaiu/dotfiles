@@ -1,0 +1,7 @@
+repo = "*"
+
+[[tabs]]
+name = "claude"
+
+[[tabs]]
+name = "shell"

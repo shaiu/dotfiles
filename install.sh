@@ -57,7 +57,7 @@ if [ ! -d "$HOME/.tmux/plugins/tpm" ]; then
 fi
 
 # Stow all packages (--adopt moves existing files into the repo)
-PACKAGES=(zsh git tmux nvim vim wezterm ghostty herdr aerospace karabiner p10k ssh)
+PACKAGES=(zsh git tmux nvim vim wezterm ghostty herdr aerospace karabiner p10k bat gh-dash zed)
 echo "==> Stowing packages: ${PACKAGES[*]}"
 for pkg in "${PACKAGES[@]}"; do
   echo "    Stowing $pkg..."
@@ -68,6 +68,11 @@ done
 if [ -f "$DOTFILES_DIR/Brewfile" ]; then
   echo "==> Installing Homebrew packages from Brewfile..."
   brew bundle --file="$DOTFILES_DIR/Brewfile" 2>&1 | tail -5
+fi
+
+if command -v bat &>/dev/null; then
+  echo "==> Building bat theme cache..."
+  bat cache --build >/dev/null
 fi
 
 echo ""
