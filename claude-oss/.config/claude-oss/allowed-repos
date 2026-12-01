@@ -1,0 +1,3 @@
+# Repos whose code may go to an open model on OpenRouter (one main-checkout path per line, ~ ok).
+# Never add repos with household, finance or personal data (ausie, actual-curator, moneyman, nanoclaw).
+~/git/eazy-moments

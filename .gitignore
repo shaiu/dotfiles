@@ -5,3 +5,6 @@
 .env*
 Brewfile.lock.json
 .zcompdump*
+
+# claude-oss package lives under .local (the *.local rule targets files like .zshrc.local)
+!claude-oss/.local/

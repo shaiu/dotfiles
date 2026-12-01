@@ -57,7 +57,7 @@ if [ ! -d "$HOME/.tmux/plugins/tpm" ]; then
 fi
 
 # Stow all packages (--adopt moves existing files into the repo)
-PACKAGES=(zsh git tmux nvim vim wezterm ghostty herdr aerospace karabiner p10k bat gh-dash zed)
+PACKAGES=(zsh git tmux nvim vim wezterm ghostty herdr aerospace karabiner p10k bat gh-dash zed claude-oss)
 echo "==> Stowing packages: ${PACKAGES[*]}"
 for pkg in "${PACKAGES[@]}"; do
   echo "    Stowing $pkg..."
