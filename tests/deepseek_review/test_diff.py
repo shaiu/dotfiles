@@ -272,6 +272,54 @@ class UnattributedContentTest(unittest.TestCase):
         )
 
 
+SYMLINK_NEW = (
+    "diff --git a/src/link.ts b/src/link.ts\nnew file mode 120000\nindex 0000000..1111111\n"
+    "--- /dev/null\n+++ b/src/link.ts\n@@ -0,0 +1 @@\n+../agent/template/user-profile.md\n"
+    "\\ No newline at end of file\n"
+)
+SYMLINK_MODE_CHANGE = (
+    "diff --git a/src/b.ts b/src/b.ts\nold mode 100644\nnew mode 120000\n"
+    "index 1111111..2222222\n--- a/src/b.ts\n+++ b/src/b.ts\n@@ -1 +1 @@\n-x\n+../secret/x.md\n"
+    "\\ No newline at end of file\n"
+)
+SYMLINK_INDEX = (
+    "diff --git a/src/c.ts b/src/c.ts\nindex 1111111..2222222 120000\n"
+    "--- a/src/c.ts\n+++ b/src/c.ts\n@@ -1 +1 @@\n-x\n+../secret/x.md\n"
+)
+SYMLINK_DELETED = (
+    "diff --git a/src/d.ts b/src/d.ts\ndeleted file mode 120000\nindex 1111111..0000000\n"
+    "--- a/src/d.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-../x.md\n"
+)
+SUBMODULE = (
+    "diff --git a/vendor/sub.ts b/vendor/sub.ts\nnew file mode 160000\nindex 0000000..1111111\n"
+    "--- /dev/null\n+++ b/vendor/sub.ts\n@@ -0,0 +1 @@\n+Subproject commit 1111111111111111111111111111111111111111\n"
+)
+
+
+class SpecialModeTest(unittest.TestCase):
+    def test_symlink_and_submodule_sections_are_special(self):
+        for raw, path in (
+            (SYMLINK_NEW, "src/link.ts"),
+            (SYMLINK_MODE_CHANGE, "src/b.ts"),
+            (SYMLINK_INDEX, "src/c.ts"),
+            (SYMLINK_DELETED, "src/d.ts"),
+            (SUBMODULE, "vendor/sub.ts"),
+        ):
+            (f,) = parse_diff(raw)
+            self.assertEqual(f.path, path)
+            self.assertTrue(f.special, path)
+
+    def test_regular_files_are_not_special(self):
+        (f,) = parse_diff(HEAD + "@@ -1 +1 @@\n-a\n+b\n")
+        self.assertFalse(f.special)
+        (f,) = parse_diff("diff --git a/a.ts b/a.ts\nnew file mode 100755\nindex 0000000..1111111\n--- /dev/null\n+++ b/a.ts\n@@ -0,0 +1 @@\n+x\n")
+        self.assertFalse(f.special)
+
+    def test_constructor_stays_backward_compatible(self):
+        from dsr.diff import FileDiff
+        self.assertFalse(FileDiff("a.ts", None, "modified", False, "t").special)
+
+
 class GlobTest(unittest.TestCase):
     def test_star_crosses_slash(self):
         self.assertTrue(glob_match("a/b/c.ts", "a/*"))
@@ -323,6 +371,13 @@ class EgressTest(unittest.TestCase):
         self.assertFalse(egress_allowed("test-fixtures/a.ts", deny))
         self.assertFalse(egress_allowed("agent/hooks/test-fixtures/b.mjs", deny))
         self.assertTrue(egress_allowed("agent/hooks/run.mjs", deny))
+
+    def test_gitignore_style_deny_globs_fail_closed(self):
+        for pat in ("agent/template", "agent/template/", "/agent/template", "/agent/template/", "agent/template/**"):
+            self.assertFalse(egress_allowed("agent/template/x.ts", [pat]), pat)
+            self.assertFalse(egress_allowed("agent/template/sub/y.py", [pat]), pat)
+            self.assertTrue(egress_allowed("agent/templates/x.ts", [pat]), pat)
+            self.assertTrue(egress_allowed("agent/other.ts", [pat]), pat)
 
     def test_repo_deny_is_case_insensitive(self):
         self.assertFalse(egress_allowed("Agent/Template/x.ts", ["agent/template/**"]))

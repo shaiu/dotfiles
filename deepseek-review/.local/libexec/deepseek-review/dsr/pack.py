@@ -2,7 +2,7 @@
 
 This is where the egress filter from `dsr.diff` is enforced. A section is
 reviewable only if its path (and, for a rename, its old path) passes
-`egress_allowed`, it is not binary, and the parser could read it. Everything
+`egress_allowed`, it is not binary, not a symlink or submodule, and the parser could read it. Everything
 else is withheld: it is not in `diff`, not fetched, and only its path is listed.
 """
 from __future__ import annotations
@@ -69,11 +69,10 @@ def build_pack(
             continue
         path_ok = egress_allowed(fd.path, repo_deny)
         old_ok = fd.old_path is None or egress_allowed(fd.old_path, repo_deny)
-        if fd.binary or not path_ok or not old_ok:
-            if fd.binary or not path_ok:
-                withheld.add(fd.path)
-            if not old_ok:
-                withheld.add(fd.old_path)  # type: ignore[arg-type]
+        if fd.binary or fd.special or not path_ok or not old_ok:
+            withheld.add(fd.path)
+            if fd.old_path is not None:
+                withheld.add(fd.old_path)  # a withheld rename lists both of its paths
             continue
         reviewable.append(fd)
 

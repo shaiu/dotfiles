@@ -429,6 +429,14 @@ class Failures(Base):
         self.assertEqual([(o.pr, o.kind) for o in outs], [(5, "retry_later"), (6, "reviewed")])
         self.assertIn("pr_error", self.log_text())
 
+    def test_bad_deny_globs_are_a_config_error(self):
+        for pat in ("agent/{a,b}", "agent/[tT]emplate", "x}", "x]"):
+            self.config["deny"] = {"shaiu/ausie": [pat]}
+            self.write_config()
+            self.assertIsNone(make_ctx(), pat)
+        self.assertIn("config_error", self.log_text())
+        self.assertIn("ValueError", self.log_text())
+
     def test_unknown_exception_logs_class_only(self):
         with mock.patch("dsr.tick.review_pr", side_effect=RuntimeError("LEAKY-secret-text")):
             outs = self.tick()

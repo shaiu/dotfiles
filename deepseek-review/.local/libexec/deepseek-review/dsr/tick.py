@@ -70,6 +70,9 @@ def _validate(cfg: Config) -> None:
         and all(isinstance(v, list) and all(isinstance(g, str) for g in v) for v in cfg.deny.values())
     ):
         raise ValueError("deny")
+    # Braces and classes are not supported by glob_match and would fail open.
+    if any(c in g for v in cfg.deny.values() for g in v for c in "{}[]"):
+        raise ValueError("deny")
 
 
 def make_ctx() -> Optional[Ctx]:

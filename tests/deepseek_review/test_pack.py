@@ -162,13 +162,29 @@ class PackTest(unittest.TestCase):
         )
         self.assertEqual(p.reviewable, [])
         self.assertEqual(p.diff, "")
-        self.assertEqual(p.withheld, ["agent/template/a.py"])
+        self.assertEqual(p.withheld, ["agent/template/a.py", "src/a.py"])
         self.assertNotIn("src/a.py", rec.calls)
 
     def test_rename_into_denied_dir_withheld(self):
         p, _ = pack_for(rename("src/a.py", "agent/template/a.py"), deny=["agent/template/**"])
         self.assertEqual(p.reviewable, [])
-        self.assertEqual(p.withheld, ["agent/template/a.py"])
+        self.assertEqual(p.withheld, ["agent/template/a.py", "src/a.py"])
+
+    def test_rename_withheld_for_any_reason_lists_both_paths(self):
+        p, _ = pack_for(rename("src/a.py", "notes.md"))
+        self.assertEqual(p.withheld, ["notes.md", "src/a.py"])
+        p, _ = pack_for(rename("notes.md", "src/a.py"))
+        self.assertEqual(p.withheld, ["notes.md", "src/a.py"])
+
+    def test_symlinks_and_submodules_withheld_never_fetched(self):
+        from test_diff import SUBMODULE, SYMLINK_INDEX, SYMLINK_MODE_CHANGE, SYMLINK_NEW
+        files = {"src/link.ts": b"PERSONAL", "src/b.ts": b"PERSONAL", "src/c.ts": b"PERSONAL",
+                 "vendor/sub.ts": b"PERSONAL", "ok.py": b"x = 1\n"}
+        p, rec = pack_for(SYMLINK_NEW + SYMLINK_MODE_CHANGE + SYMLINK_INDEX + SUBMODULE + mod("ok.py"), files)
+        self.assertEqual(p.withheld, ["src/b.ts", "src/c.ts", "src/link.ts", "vendor/sub.ts"])
+        self.assertEqual([f.path for f in p.reviewable], ["ok.py"])
+        self.assertEqual(sorted(rec.calls), ["CLAUDE.md", "ok.py"])
+        self.assertNotIn("agent/template", p.diff)
 
     def test_rename_allowed_uses_new_path(self):
         p, rec = pack_for(rename("old.py", "new.py"), {"new.py": b"n", "old.py": b"o"})

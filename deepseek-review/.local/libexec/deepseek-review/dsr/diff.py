@@ -36,6 +36,10 @@ class FileDiff:
     # New-side line numbers of "+" and context lines (what GitHub accepts with
     # side RIGHT). Empty for deleted, binary and unparseable files.
     new_lines: Set[int] = field(default_factory=set)
+    # A symlink (120000) or submodule (160000) on either side. Its "content" is a
+    # target path, and fetching the path at the head SHA would return the target
+    # file's text, so it is never fetched or sent.
+    special: bool = False
 
 
 # --- globs and the egress filter -------------------------------------------
@@ -100,7 +104,11 @@ def egress_allowed(path: str, repo_deny: List[str]) -> bool:
         if any(glob_match(p, pat, ignore_case=True) for p in parts):
             return False
     for pat in repo_deny or []:
-        if glob_match(path, pat, ignore_case=True):
+        # gitignore style: "dir", "dir/" and "/dir" all deny everything under dir.
+        p = pat[1:] if pat.startswith("/") else pat
+        if glob_match(path, p, ignore_case=True):
+            return False
+        if glob_match(path, p.rstrip("/") + "/**", ignore_case=True):
             return False
     return True
 
@@ -225,6 +233,10 @@ _HEADER_OK = (
     re.compile(r"(dis)?similarity index \d+%"),
     re.compile(r"Binary files .* differ"),
 )
+# A file mode that makes the "content" something other than the file's own text.
+_SPECIAL_MODE = re.compile(
+    r"(?:(?:old|new|new file|deleted file) mode |index [0-9a-f]+\.\.[0-9a-f]+ )(?:120000|160000)"
+)
 _B85 = frozenset("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~")
 _BIN_SIZE = re.compile(r"(literal|delta) \d+")
 
@@ -261,7 +273,7 @@ def _parse_section(text: str) -> FileDiff:
     if lines[-1] == "":
         lines.pop()  # the final newline, not a blank line
     header_line = lines[0][len("diff --git "):]
-    flags = {"new": False, "deleted": False, "binary": False, "patch": False}
+    flags = {"new": False, "deleted": False, "binary": False, "patch": False, "special": False}
     minus = plus = None  # path, or None for /dev/null, once seen
     seen = {"minus": False, "plus": False}
     rename_from = rename_to = None
@@ -277,6 +289,8 @@ def _parse_section(text: str) -> FileDiff:
             if not _binary_line_ok(ln):
                 bad = True
             continue
+        if _SPECIAL_MODE.fullmatch(ln):
+            flags["special"] = True
         try:
             if ln.startswith("rename from "):
                 bad = bad or rename_from is not None
@@ -347,7 +361,7 @@ def _parse_section(text: str) -> FileDiff:
 
     if status == "deleted":
         new_lines = set()  # never a commentable line on a deleted file
-    return FileDiff(path, old_path, status, flags["binary"], text, new_lines)
+    return FileDiff(path, old_path, status, flags["binary"], text, new_lines, flags["special"])
 
 
 def _new_lines(lines: List[str], start: int) -> Optional[Set[int]]:
