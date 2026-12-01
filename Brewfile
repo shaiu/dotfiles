@@ -27,6 +27,14 @@ brew "yq"            # YAML processor
 brew "htop"          # better top
 brew "tldr"          # simplified man pages
 brew "tree"          # directory tree
+brew "fx"            # terminal JSON viewer
+brew "glow"          # render markdown in the terminal
+brew "gum"           # shell script UI helpers
+brew "just"          # project command runner
+brew "rtk"           # token-saving CLI proxy for Claude Code
+brew "coreutils"
+brew "wget"
+brew "watch"
 
 # Git
 brew "git"
@@ -37,6 +45,7 @@ brew "lazygit"       # TUI for git
 # Development
 brew "nvm"           # Node version manager
 brew "pipx"          # Python app installer
+brew "uv"            # Python package and project manager
 brew "go"
 brew "rustup"
 
@@ -45,6 +54,19 @@ brew "kubectl"
 brew "kubectx"       # switch k8s contexts
 brew "krew"          # kubectl plugin manager
 brew "stern"         # multi-pod log tailing
+brew "k9s"           # k8s TUI
+brew "lazydocker"    # docker TUI
+
+# Networking
+brew "cloudflared"   # Cloudflare tunnels (VPS SSH)
+
+# Media
+brew "ffmpeg"
+brew "mpv"
+brew "yt-dlp"
+
+# Notifications
+brew "terminal-notifier"
 
 # Terminal emulator
 cask "ghostty"
@@ -58,3 +80,4 @@ cask "karabiner-elements"
 
 # Fonts
 cask "font-meslo-lg-nerd-font"
+cask "font-jetbrains-mono-nerd-font"  # WezTerm, Ghostty
