@@ -1,0 +1,100 @@
+#!/bin/bash
+# claude-oss: Claude Code pointed at an open model on OpenRouter, for cheap Shepherdr lanes.
+#
+# The file is named `claude` on purpose. Shepherdr (herdr-task) recognises a Claude lane by the
+# basename of argv[0] and only then adds its permissions, approval hook and idleCompaction to the
+# lane's --settings. Start a lane with it:
+#   herdr-task start <id> --argv '["/Users/<you>/.local/libexec/claude-oss/claude"]'
+#
+# What it does, then execs the real Claude Code:
+#   1. Refuses to run unless the repo's main checkout is listed in ~/.config/claude-oss/allowed-repos.
+#   2. Refuses to run unless the OpenRouter key is in the macOS Keychain (read at run time by
+#      apiKeyHelper, so the key never appears in argv, env or ps).
+#   3. Merges OpenRouter settings into the --settings JSON it was given (flag settings beat
+#      ~/.claude/settings.json), and pins every model slot (main, opus/sonnet/haiku aliases,
+#      background, subagents) to one open model, so nothing is billed as Claude through OpenRouter.
+set -euo pipefail
+
+CONF="${CLAUDE_OSS_CONFIG:-$HOME/.config/claude-oss}"
+REAL_CLAUDE="${CLAUDE_OSS_REAL:-$HOME/.local/bin/claude}"
+MODEL="deepseek/deepseek-v4.1-flash-1017"
+KEYCHAIN_SERVICE="openrouter-claude-oss"
+BASE_URL="https://openrouter.ai/api"
+[ -f "$CONF/config" ] && . "$CONF/config"
+
+die() { echo "claude-oss: $1" >&2; exit "${2:-64}"; }
+
+# 1. Allowed repos only. A Shepherdr worktree resolves to its main checkout through git's common dir.
+common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) \
+  || die "not inside a git repo ($PWD); open-model lanes run only in allowed repos" 64
+repo=$(cd "$(dirname "$common")" && pwd -P)
+allowed=0
+if [ -f "$CONF/allowed-repos" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"; line="${line#"${line%%[![:space:]]*}"}"; line="${line%"${line##*[![:space:]]}"}"
+    [ -z "$line" ] && continue
+    line="${line/#\~/$HOME}"
+    [ -d "$line" ] && line=$(cd "$line" && pwd -P)
+    [ "$line" = "$repo" ] && { allowed=1; break; }
+  done < "$CONF/allowed-repos"
+fi
+[ "$allowed" = 1 ] || die "$repo is not in $CONF/allowed-repos; refusing to send it to OpenRouter" 65
+
+# 2. The key must exist (its value is only read later, by Claude Code's apiKeyHelper).
+security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$USER" >/dev/null 2>&1 \
+  || die "no Keychain item '$KEYCHAIN_SERVICE' for $USER; add it with: security add-generic-password -s $KEYCHAIN_SERVICE -a \"\$USER\" -w" 66
+
+# 3. Rewrite the arguments: drop any --model, merge our settings into --settings (or add one).
+MERGE=$(cat <<'PY'
+import json, os, sys
+
+real, model, service, base_url, *args = sys.argv[1:]
+user = os.environ.get("USER", "")
+ours = {
+    "model": model,
+    "apiKeyHelper": f"/usr/bin/security find-generic-password -s {service} -a {user} -w",
+    "env": {
+        "ANTHROPIC_BASE_URL": base_url,
+        "ANTHROPIC_API_KEY": "",
+        "ANTHROPIC_MODEL": model,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+        "ANTHROPIC_SMALL_FAST_MODEL": model,
+        "CLAUDE_CODE_SUBAGENT_MODEL": model,
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    },
+}
+
+out, settings, i = [], None, 0
+while i < len(args):
+    a = args[i]
+    if a in ("--model", "--settings") and i + 1 < len(args):
+        if a == "--settings":
+            if settings is not None:
+                sys.exit("claude-oss: more than one --settings; refusing to guess which one wins")
+            raw = args[i + 1]
+            try:
+                settings = json.loads(raw)
+            except ValueError:
+                with open(os.path.expanduser(raw)) as f:
+                    settings = json.load(f)
+            if not isinstance(settings, dict):
+                sys.exit("claude-oss: --settings is not a JSON object")
+        i += 2
+        continue
+    if a.startswith("--model=") or a.startswith("--settings="):
+        sys.exit(f"claude-oss: use '{a.split('=')[0]} VALUE', not '{a.split('=')[0]}=VALUE'")
+    out.append(a)
+    i += 1
+
+merged = dict(settings or {})
+merged["env"] = {**(merged.get("env") or {}), **ours["env"]}
+merged["model"] = ours["model"]
+merged["apiKeyHelper"] = ours["apiKeyHelper"]
+
+argv = [real, "--model", model, "--settings", json.dumps(merged)] + out
+os.execv(real, argv)
+PY
+)
+exec /usr/bin/python3 -I -c "$MERGE" "$REAL_CLAUDE" "$MODEL" "$KEYCHAIN_SERVICE" "$BASE_URL" "$@"
