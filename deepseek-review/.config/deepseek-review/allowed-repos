@@ -1,0 +1,6 @@
+# Repos whose code may be sent to DeepSeek (via OpenRouter) for review. One owner/name per line.
+# Separate from claude-oss's allowed-repos on purpose; see
+# docs/superpowers/specs/2026-12-01-deepseek-pr-reviewer-design.md (section 6).
+shaiu/eazy-moments
+shaiu/ausie
+shaiu/nanoclaw
