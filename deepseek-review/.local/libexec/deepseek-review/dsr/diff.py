@@ -195,7 +195,9 @@ def _marker_path(raw: str, prefix: str) -> Optional[str]:
     if raw.startswith('"'):
         p = _whole_quoted(raw)
     else:
-        p = raw.split("\t", 1)[0]  # git adds a tab after paths with spaces
+        p, _, tail = raw.partition("\t")  # git adds a bare tab after paths with spaces
+        if tail:
+            raise ValueError("text after the tab")
     if p == "/dev/null":
         return None
     return _strip_prefix(p, prefix)
@@ -206,9 +208,40 @@ def _plain_or_quoted(raw: str) -> str:
 
 
 # --- parsing ----------------------------------------------------------------
+#
+# Every line of a section's `text` must be attributed: a header line we
+# understand, a counted hunk line, a "\\ No newline" marker, or a well-formed
+# binary-patch line. A section with any line we cannot account for is
+# UNPARSEABLE, because `text` is what gets sent and we cannot vouch for it.
 
-_SECTION = re.compile(r"^diff --git ", re.MULTILINE)
+_SECTION = re.compile(r"^diff ", re.MULTILINE)
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_NO_NEWLINE = "\\ No newline at end of file"
+
+# Header lines git may emit, other than the path lines handled separately.
+_HEADER_OK = (
+    re.compile(r"index [0-9a-f]+\.\.[0-9a-f]+( [0-7]+)?"),
+    re.compile(r"(old|new|new file|deleted file) mode [0-7]+"),
+    re.compile(r"(dis)?similarity index \d+%"),
+    re.compile(r"Binary files .* differ"),
+)
+_B85 = frozenset("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~")
+_BIN_SIZE = re.compile(r"(literal|delta) \d+")
+
+
+def _binary_line_ok(ln: str) -> bool:
+    """One line of a "GIT binary patch" body: "literal N", "delta N", a blank
+    separator, or a base85 data line whose length char matches its payload."""
+    if ln == "" or _BIN_SIZE.fullmatch(ln):
+        return True
+    c = ln[0]
+    if "A" <= c <= "Z":
+        nbytes = ord(c) - ord("A") + 1
+    elif "a" <= c <= "z":
+        nbytes = ord(c) - ord("a") + 27
+    else:
+        return False
+    return len(ln) - 1 == ((nbytes + 3) // 4) * 5 and all(ch in _B85 for ch in ln[1:])
 
 
 def _unique(values: List[str]) -> Optional[str]:
@@ -217,12 +250,20 @@ def _unique(values: List[str]) -> Optional[str]:
     return values[0]
 
 
+def _unparseable(text: str, binary: bool = False) -> FileDiff:
+    return FileDiff(UNPARSEABLE, None, "modified", binary, text, set())
+
+
 def _parse_section(text: str) -> FileDiff:
+    if not text.startswith("diff --git "):
+        return _unparseable(text)  # "diff --cc", "diff --combined", anything else
     lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()  # the final newline, not a blank line
     header_line = lines[0][len("diff --git "):]
-    flags = {"new": False, "deleted": False, "binary": False}
-    minus = plus = None  # ("path"|None for /dev/null) once seen
-    seen_minus = seen_plus = False
+    flags = {"new": False, "deleted": False, "binary": False, "patch": False}
+    minus = plus = None  # path, or None for /dev/null, once seen
+    seen = {"minus": False, "plus": False}
     rename_from = rename_to = None
     bad = False
 
@@ -232,20 +273,34 @@ def _parse_section(text: str) -> FileDiff:
         if ln.startswith("@@ "):
             body_start = idx
             break
+        if flags["patch"]:
+            if not _binary_line_ok(ln):
+                bad = True
+            continue
         try:
-            if ln.startswith("new file mode"):
-                flags["new"] = True
-            elif ln.startswith("deleted file mode"):
-                flags["deleted"] = True
-            elif ln.startswith("rename from "):
+            if ln.startswith("rename from "):
+                bad = bad or rename_from is not None
                 rename_from = _plain_or_quoted(ln[len("rename from "):])
             elif ln.startswith("rename to "):
+                bad = bad or rename_to is not None
                 rename_to = _plain_or_quoted(ln[len("rename to "):])
             elif ln.startswith("--- "):
-                minus, seen_minus = _marker_path(ln[4:], "a/"), True
+                bad = bad or seen["minus"]
+                minus, seen["minus"] = _marker_path(ln[4:], "a/"), True
             elif ln.startswith("+++ "):
-                plus, seen_plus = _marker_path(ln[4:], "b/"), True
-            elif ln.startswith("Binary files ") or ln.startswith("GIT binary patch"):
+                bad = bad or seen["plus"]
+                plus, seen["plus"] = _marker_path(ln[4:], "b/"), True
+            elif ln == "GIT binary patch":
+                flags["binary"] = flags["patch"] = True
+            elif not any(r.fullmatch(ln) for r in _HEADER_OK):
+                bad = True  # unknown header line (this includes "copy from/to")
+            elif ln.startswith("new file mode "):
+                bad = bad or flags["new"]
+                flags["new"] = True
+            elif ln.startswith("deleted file mode "):
+                bad = bad or flags["deleted"]
+                flags["deleted"] = True
+            elif ln.startswith("Binary files "):
                 flags["binary"] = True
         except ValueError:
             bad = True
@@ -255,7 +310,9 @@ def _parse_section(text: str) -> FileDiff:
     status = "modified"
     try:
         if bad:
-            raise ValueError("unreadable header line")
+            raise ValueError("unreadable or repeated header line")
+        if flags["binary"] and body_start < len(lines):
+            raise ValueError("binary file with a text hunk")
         renamed = rename_from is not None or rename_to is not None
         header = None if renamed else _header_paths(header_line)
         if renamed:
@@ -266,10 +323,8 @@ def _parse_section(text: str) -> FileDiff:
             news = [rename_to] + ([plus] if plus else [])
             old_path, path = _unique(olds), _unique(news)
         else:
-            if flags["new"] and flags["deleted"]:
-                raise ValueError("both new and deleted")
-            deleted = flags["deleted"] or (seen_plus and plus is None)
-            added = flags["new"] or (seen_minus and minus is None)
+            deleted = flags["deleted"] or (seen["plus"] and plus is None)
+            added = flags["new"] or (seen["minus"] and minus is None)
             if deleted and added:
                 raise ValueError("both new and deleted")
             olds = ([minus] if minus else []) + ([header[0]] if header else [])
@@ -284,43 +339,50 @@ def _parse_section(text: str) -> FileDiff:
                 status, path = "added", _unique(news)
             else:
                 path = _unique(olds + news)
-    except ValueError:
-        path, old_path, status = UNPARSEABLE, None, "modified"
-
-    new_lines: Set[int] = set()
-    if path != UNPARSEABLE and status != "deleted" and not flags["binary"]:
         new_lines = _new_lines(lines, body_start)
+        if new_lines is None:
+            raise ValueError("hunk lines not accounted for")
+    except ValueError:
+        return _unparseable(text, flags["binary"])
+
+    if status == "deleted":
+        new_lines = set()  # never a commentable line on a deleted file
     return FileDiff(path, old_path, status, flags["binary"], text, new_lines)
 
 
-def _new_lines(lines: List[str], start: int) -> Set[int]:
+def _new_lines(lines: List[str], start: int) -> Optional[Set[int]]:
+    """New-side line numbers of "+" and context lines, or None if any line
+    from `start` on is not consumed by a counted hunk (or a no-newline marker)."""
     out: Set[int] = set()
     old_left = new_left = 0
     new_no = 0
     for ln in lines[start:]:
+        if ln == _NO_NEWLINE:
+            continue
         if old_left <= 0 and new_left <= 0:
             m = _HUNK.match(ln)
-            if m:
-                old_left = int(m.group(2)) if m.group(2) is not None else 1
-                new_left = int(m.group(4)) if m.group(4) is not None else 1
-                new_no = int(m.group(3))
-            continue  # stray text between hunks is ignored
-        if ln.startswith("\\"):
-            continue  # "\ No newline at end of file"
+            if not m:
+                return None  # text outside any hunk
+            old_left = int(m.group(2)) if m.group(2) is not None else 1
+            new_left = int(m.group(4)) if m.group(4) is not None else 1
+            new_no = int(m.group(3))
+            continue
         tag = ln[:1]
-        if tag == "+":
+        if tag == "+" and new_left > 0:
             out.add(new_no)
             new_no += 1
             new_left -= 1
-        elif tag == "-":
+        elif tag == "-" and old_left > 0:
             old_left -= 1
-        elif tag == " " or ln == "":
+        elif (tag == " " or ln == "") and old_left > 0 and new_left > 0:
             out.add(new_no)
             new_no += 1
             old_left -= 1
             new_left -= 1
         else:
-            old_left = new_left = 0  # malformed hunk: stop trusting it
+            return None  # malformed hunk line or count overrun
+    if old_left > 0 or new_left > 0:
+        return None  # truncated hunk
     return out
 
 

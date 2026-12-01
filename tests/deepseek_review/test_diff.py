@@ -156,6 +156,122 @@ class ParseDiffTest(unittest.TestCase):
         self.assertEqual(parse_diff("not a diff\n"), [])
 
 
+HEAD = "diff --git a/src/a.ts b/src/a.ts\nindex 111..222 100644\n--- a/src/a.ts\n+++ b/src/a.ts\n"
+
+
+class UnattributedContentTest(unittest.TestCase):
+    """Every line of FileDiff.text is what gets sent, so a section with a line
+    the parser did not read must come out UNPARSEABLE."""
+
+    def only(self, raw):
+        (f,) = parse_diff(raw)
+        self.assertEqual(f.path, UNPARSEABLE, raw)
+        self.assertEqual(f.new_lines, set())
+        self.assertFalse(egress_allowed(f.path, []))
+        return f
+
+    def test_baseline_head_parses(self):
+        (f,) = parse_diff(HEAD + "@@ -1 +1 @@\n-a\n+b\n")
+        self.assertEqual((f.path, f.new_lines), ("src/a.ts", {1}))
+
+    def test_foreign_diff_cc_block_is_split_out_not_absorbed(self):
+        raw = (
+            HEAD + "@@ -1 +1 @@\n-a\n+b\n"
+            "diff --cc data/people.json\nindex 1,2..3\n--- a/data/people.json\n+++ b/data/people.json\n"
+            "@@@ -1 -1 +1 @@@\n PERSONAL\n"
+        )
+        first, second = parse_diff(raw)
+        self.assertEqual(first.path, "src/a.ts")
+        self.assertNotIn("people.json", first.text)
+        self.assertEqual(second.path, UNPARSEABLE)
+        self.assertTrue(second.text.startswith("diff --cc "))
+
+    def test_diff_combined_alone(self):
+        self.only("diff --combined src/a.ts\n@@@ -1 -1 +1 @@@\n x\n")
+
+    def test_extra_line_beyond_hunk_counts(self):
+        self.only(HEAD + "@@ -1 +1 @@\n-a\n+b\n+PERSONAL more\n")
+
+    def test_stray_text_between_hunks(self):
+        self.only(HEAD + "@@ -1 +1 @@\n-a\n+b\nPERSONAL stray\n@@ -5 +5 @@\n-c\n+d\n")
+
+    def test_stray_text_after_last_hunk(self):
+        self.only(HEAD + "@@ -1 +1 @@\n-a\n+b\n\nPERSONAL\n")
+
+    def test_malformed_hunk_line(self):
+        self.only(HEAD + "@@ -1,2 +1,2 @@\n x\nPERSONAL no tag\n")
+
+    def test_truncated_hunk(self):
+        self.only(HEAD + "@@ -1,3 +1,3 @@\n x\n y\n")
+
+    def test_count_overrun_of_one_side(self):
+        self.only(HEAD + "@@ -1,2 +1,1 @@\n-a\n-b\n+c\n+d\n")
+
+    def test_no_newline_marker_with_foreign_text(self):
+        self.only(HEAD + "@@ -1 +1 @@\n-a\n+b\n\\ PERSONAL text\n")
+
+    def test_unknown_header_line(self):
+        self.only(
+            "diff --git a/src/a.ts b/src/a.ts\nPERSONAL junk\n--- a/src/a.ts\n+++ b/src/a.ts\n"
+            "@@ -1 +1 @@\n-a\n+b\n"
+        )
+
+    def test_blank_line_in_header_region(self):
+        self.only("diff --git a/src/a.ts b/src/a.ts\n\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+b\n")
+
+    def test_header_line_with_trailing_text(self):
+        self.only("diff --git a/src/a.ts b/src/a.ts\nindex 111..222 100644 PERSONAL\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+b\n")
+
+    def test_text_after_tab_on_path_line(self):
+        self.only("diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\tPERSONAL\n+++ b/src/a.ts\n@@ -1 +1 @@\n-a\n+b\n")
+
+    def test_repeated_minus_line(self):
+        self.only(
+            "diff --git a/src/a.ts b/src/a.ts\n--- a/notes.md\n--- a/src/a.ts\n+++ b/src/a.ts\n"
+            "@@ -1 +1 @@\n-a\n+b\n"
+        )
+
+    def test_repeated_plus_line(self):
+        self.only(
+            "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/notes.md\n+++ b/src/a.ts\n"
+            "@@ -1 +1 @@\n-a\n+b\n"
+        )
+
+    def test_repeated_rename_line(self):
+        self.only(
+            "diff --git a/x.ts b/y.ts\nrename from notes.md\nrename from x.ts\nrename to y.ts\n"
+        )
+
+    def test_repeated_mode_lines(self):
+        self.only("diff --git a/a.ts b/a.ts\nnew file mode 100644\nnew file mode 100644\n--- /dev/null\n+++ b/a.ts\n@@ -0,0 +1 @@\n+x\n")
+
+    def test_copy_lines_are_not_trusted(self):
+        self.only("diff --git a/src/a.ts b/src/a.ts\ncopy from PERSONAL text\ncopy to src/a.ts\n")
+
+    def test_binary_patch_fixture_parses(self):
+        (f,) = load("binary_patch.diff")
+        self.assertEqual((f.path, f.status, f.binary, f.new_lines), ("b.bin", "added", True, set()))
+
+    def test_binary_patch_with_injected_line(self):
+        raw = (FIXTURES / "binary_patch.diff").read_text(encoding="utf-8")
+        self.only(raw + "PERSONAL name and phone\n")
+        lines = raw.split("\n")
+        lines.insert(5, "PERSONAL name and phone")
+        self.only("\n".join(lines))
+
+    def test_binary_patch_wrong_length_char(self):
+        raw = (FIXTURES / "binary_patch.diff").read_text(encoding="utf-8")
+        lines = raw.split("\n")
+        lines[5] = "A" + lines[5][1:]
+        self.only("\n".join(lines))
+
+    def test_binary_marker_with_a_text_hunk(self):
+        self.only(
+            "diff --git a/src/a.ts b/src/a.ts\nBinary files a/src/a.ts and b/src/a.ts differ\n"
+            "@@ -1 +1 @@\n-a\n+PERSONAL\n"
+        )
+
+
 class GlobTest(unittest.TestCase):
     def test_star_crosses_slash(self):
         self.assertTrue(glob_match("a/b/c.ts", "a/*"))
