@@ -19,6 +19,17 @@ class StateTests(unittest.TestCase):
         self.dir = Path(self._td.name) / "state"
         self.path = self.dir / "state.json"
 
+    def test_rounds_counts_review_records_of_that_pr(self):
+        s = State(self.path)
+        s.record("a/b", 1, "s1", kind="review")
+        s.record("a/b", 1, "s2", kind="review")
+        s.record("a/b", 1, "s3", kind="round_cap")
+        s.record("a/b", 1, "s4", attempts=1)
+        s.record("a/b", 2, "s5", kind="review")
+        self.assertEqual(s.rounds("a/b", 1), 2)
+        self.assertEqual(s.rounds("a/b", 2), 1)
+        self.assertEqual(s.rounds("a/b", 3), 0)
+
     def test_state_roundtrip_and_corrupt(self):
         s = State(self.path)
         self.assertFalse(s.seen("a/b", 1, "sha1"))

@@ -107,6 +107,7 @@ class GitHub:
         self._pem = pem
         self._openssl = openssl or os.environ.get("DSR_OPENSSL", "/usr/bin/openssl")
         self._tokens: Dict[str, str] = {}
+        self._bot_login: Optional[str] = None
 
     # --- transport -------------------------------------------------------
 
@@ -284,6 +285,34 @@ class GitHub:
             for run in self.our_check_runs(repo, sha)
             if run.get("external_id") == "review"
         )
+
+    def bot_login(self) -> str:
+        """The App's bot account login (`<slug>[bot]`), cached for this client's life."""
+        if self._bot_login is None:
+            route = "GET /app"
+            doc = self._app_call("GET", "/app", route)
+            slug = doc.get("slug") if isinstance(doc, dict) else None
+            if not isinstance(slug, str) or not slug:
+                raise GitHubError("http", 200, route)
+            self._bot_login = slug + "[bot]"
+        return self._bot_login
+
+    def our_reviews(self, repo: str, n: int) -> List[Tuple[str, int]]:
+        """(commit_id, review id) of every review this App posted on the PR."""
+        route = "GET /repos/{r}/pulls/{n}/reviews"
+        me = self.bot_login()
+        out: List[Tuple[str, int]] = []
+        for page in self._pages(repo, "/repos/%s/pulls/%d/reviews?per_page=100" % (repo, n), route):
+            if not isinstance(page, list):
+                raise GitHubError("http", 200, route)
+            for rev in page:
+                user = rev.get("user") if isinstance(rev, dict) else None
+                if not (isinstance(user, dict) and user.get("type") == "Bot" and user.get("login") == me):
+                    continue
+                commit_id, rid = rev.get("commit_id"), rev.get("id")
+                if isinstance(commit_id, str) and isinstance(rid, int) and not isinstance(rid, bool):
+                    out.append((commit_id, rid))
+        return out
 
     def _created_id(self, raw: bytes, status: int, route: str) -> int:
         doc = self._json(raw, status, route)

@@ -275,6 +275,35 @@ class ClientTests(Base):
             fake.on("GET", r"/repos/owner/name/commits/c3/check-runs", runs("review"))
             self.assertEqual(self.gh(fake).rounds_used(REPO, 3), 2)
 
+    def test_bot_login_cached_and_slug_required(self):
+        with FakeGitHub() as fake:
+            fake.on("GET", r"/app", (200, {"slug": "my-app"}))
+            gh = self.gh(fake)
+            self.assertEqual(gh.bot_login(), "my-app[bot]")
+            self.assertEqual(gh.bot_login(), "my-app[bot]")
+            self.assertEqual(len(fake.requests_to("GET", r"/app")), 1)
+            self.assertTrue(fake.requests_to("GET", r"/app")[0]["headers"]["authorization"].startswith("Bearer "))
+        with FakeGitHub() as fake:
+            fake.on("GET", r"/app", (200, {"name": "x"}))
+            with self.assertRaises(GitHubError) as cm:
+                self.gh(fake).bot_login()
+        self.assertEqual(cm.exception.kind, "http")
+
+    def test_our_reviews_only_ours(self):
+        def review(rid, login, typ, sha):
+            return {"id": rid, "commit_id": sha, "user": {"login": login, "type": typ}}
+        with FakeGitHub() as fake:
+            fake.on("GET", r"/app", (200, {"slug": "my-app"}))
+            fake.on("GET", r"/repos/owner/name/pulls/3/reviews", (200, [
+                review(1, "my-app[bot]", "Bot", "c1"),
+                review(2, "someone", "User", "c1"),
+                review(3, "my-app[bot]", "User", "c2"),
+                review(4, "other[bot]", "Bot", "c3"),
+                {"id": 5, "commit_id": "c4", "user": None},
+                review(6, "my-app[bot]", "Bot", "c5"),
+            ]))
+            self.assertEqual(self.gh(fake).our_reviews(REPO, 3), [("c1", 1), ("c5", 6)])
+
     def test_create_check_run_payload(self):
         with FakeGitHub() as fake:
             fake.on("POST", r"/repos/owner/name/check-runs", (201, {"id": 555}))

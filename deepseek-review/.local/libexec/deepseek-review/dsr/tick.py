@@ -11,12 +11,12 @@ import base64
 import binascii
 import json
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from .config import Config, Paths, load_config, read_secret
 from .diff import parse_diff
-from .findings import Placed, check_summary, inline_comment, place, review_body
+from .findings import Placed, check_summary, inline_comment, marker, place, review_body
 from .github import GitHub, GitHubError
 from .model import ModelError, ModelResult, ask
 from .pack import build_pack
@@ -38,8 +38,8 @@ class Ctx:
     config: Config
     github_base: str
     openrouter_base: str
-    gh: Optional[GitHub] = None
-    openrouter_key: Optional[str] = None
+    gh: Optional[GitHub] = field(default=None, repr=False)
+    openrouter_key: Optional[str] = field(default=None, repr=False)
 
 
 @dataclass
@@ -162,10 +162,20 @@ def review_pr(
 ) -> Outcome:
     """Review one PR head once.
 
-    Order: pull (open? seen? pending check?), round cap, diff + pack (nothing
-    reviewable / too large, both before any model call), ask (3 attempts per
-    SHA), place, dry-run output, stale guard, review (then record), check (then
-    record). A dry run reads and calls the model but writes and posts nothing.
+    Order: pull (open? seen? pending check? review already on GitHub?), round
+    cap, attempt count, diff + pack (nothing reviewable / too large, both before
+    any model call), ask, place, dry-run output, stale guard, review (then
+    record), check (then record). A dry run reads and calls the model but writes
+    and posts nothing.
+
+    Attempts: one is counted when the work starts (before the diff is fetched),
+    so any failure after that, API or not, is bounded to MAX_ATTEMPTS model
+    calls per SHA. A "task left ready" discard on the same SHA therefore uses
+    one attempt too.
+
+    GitHub is the source of truth for "was this SHA reviewed": a review we
+    posted whose local record was lost (ambiguous 5xx, crash, disk error) is
+    found again through `our_reviews` and recorded instead of asked for twice.
     """
     gh, cfg = ctx.gh, ctx.config
     assert gh is not None and ctx.openrouter_key is not None
@@ -203,14 +213,14 @@ def review_pr(
 
     def failed(sha: str, err: Exception) -> Outcome:
         detail = _err_detail(err)
-        if state is None:
-            return done(sha, "retry_later", detail=detail)
-        if state.bump_attempt(repo, pr, sha) < MAX_ATTEMPTS:
+        if state is None or state.attempts(repo, pr, sha) < MAX_ATTEMPTS:
             return done(sha, "retry_later", detail=detail)
         title, summary = check_summary(
             "failed", reason="The review could not be completed (%s)." % getattr(err, "kind", "error"))
         post_check(sha, "failed", title, summary, "skip:failed")
         return done(sha, "failed", detail=detail)
+
+    reviews: List[Tuple[str, int]] = []
 
     # 1. open? seen? a check still owed from an earlier tick?
     cur = gh.pull(repo, pr)
@@ -229,10 +239,34 @@ def review_pr(
             return done(sha, "skipped_seen")
         if state.seen(repo, pr, sha) or gh.our_check_runs(repo, sha):
             return done(sha, "skipped_seen")
+        reviews = gh.our_reviews(repo, pr)
+        review_id = next((rid for commit_id, rid in reviews if commit_id == sha), None)
+        if review_id is not None:
+            # Our review is on GitHub but never got recorded or its check posted.
+            summary = ("A review was posted on this commit; its summary was not recorded locally.\n\n"
+                       + marker("review"))
+            state.record(repo, pr, sha, kind="review", review_id=review_id,
+                         check_external_id="review", check_title="Review posted", check_summary=summary)
+            cid = gh.create_check_run(repo, sha, "Review posted", summary, "review")
+            state.record(repo, pr, sha, check_run_id=cid)
+            return done(sha, "skipped_seen", detail="review recovered")
 
-    # 2. round cap
-    if state is not None and gh.rounds_used(repo, pr) >= cfg.max_rounds:
-        return skip(sha, "round_cap", [])
+    # 2. round cap. Counted three ways because each alone can undercount: check
+    # runs vanish with a force-push, a review can lack its check, local state can be lost.
+    if state is not None:
+        rounds = max(
+            gh.rounds_used(repo, pr),
+            len({commit_id for commit_id, _ in reviews}),
+            state.rounds(repo, pr),
+        )
+        if rounds >= cfg.max_rounds:
+            return skip(sha, "round_cap", [])
+        # 3a. count the attempt now: whatever goes wrong from here on is bounded.
+        if state.bump_attempt(repo, pr, sha) > MAX_ATTEMPTS:
+            title, summary = check_summary(
+                "failed", reason="The review could not be completed (repeated errors).")
+            post_check(sha, "failed", title, summary, "skip:failed")
+            return done(sha, "failed", detail="attempts exhausted")
 
     # 3-4. diff, pack, model. Nothing reviewable and too large are decided before any model call.
     skip_kind: Optional[str] = None

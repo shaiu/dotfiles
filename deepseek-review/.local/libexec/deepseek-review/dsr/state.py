@@ -146,6 +146,11 @@ class State:
         rec.update(fields)
         self._save()
 
+    def rounds(self, repo: str, pr: int) -> int:
+        """How many head SHAs of this PR this Mac recorded as reviewed."""
+        shas = self._prs.get(_key(repo, pr), {})
+        return sum(1 for rec in shas.values() if rec.get("kind") == "review")
+
     def attempts(self, repo: str, pr: int, sha: str) -> int:
         rec = self._rec(repo, pr, sha, False)
         return int(rec.get("attempts", 0)) if rec else 0

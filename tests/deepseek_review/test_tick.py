@@ -15,7 +15,7 @@ from urllib.parse import unquote
 
 from dsr.cli import main
 from dsr.state import State, tick_lock
-from dsr.tick import make_ctx, run_tick
+from dsr.tick import ensure_secrets, make_ctx, run_tick
 from fakes import FakeGitHub, FakeOpenRouter, completion
 
 KEY = "sk-or-TESTKEY-9f3a7c"
@@ -79,6 +79,7 @@ class Base(unittest.TestCase):
         self.diff_text, self.diff_status = DIFF_A, 200
         self.head_shas, self.pr_state, self.pull_calls = [SHA], "open", 0
         self.commits = [SHA]
+        self.reviews, self.review_store_on_error = [], False
         self.files = {"src/a.ts": b"const a = 1;\nconst d = 4;\n"}
         self.gh = FakeGitHub()
         self.gh.__enter__()
@@ -147,6 +148,9 @@ class Base(unittest.TestCase):
         def post_review(req):
             self.review_posts.append(req["body"])
             status = self.review_statuses.pop(0) if self.review_statuses else 200
+            if status < 300 or self.review_store_on_error:  # GitHub may keep a review it answered 5xx to
+                self.reviews.append({"id": 900, "commit_id": req["body"]["commit_id"],
+                                     "user": {"login": "dsr-test[bot]", "type": "Bot"}})
             return status, {"id": 900} if status < 300 else {"message": "bad"}
 
         def get_content(req):
@@ -155,7 +159,9 @@ class Base(unittest.TestCase):
                 return 200, self.files[path], {"Content-Type": "text/plain"}
             return 404, {"message": "nf"}
 
+        self.gh.on("GET", r"/app", (200, {"slug": "dsr-test"}))
         self.gh.on("GET", R + r"/pulls/\d+", get_pull)
+        self.gh.on("GET", R + r"/pulls/\d+/reviews", lambda req: (200, list(self.reviews)))
         self.gh.on("GET", R + r"/pulls/\d+/commits", lambda req: (200, [{"sha": s} for s in self.commits]))
         self.gh.on("GET", R + r"/commits/[0-9a-f]+/check-runs", get_checks)
         self.gh.on("GET", R + r"/contents/.+", get_content)
@@ -274,6 +280,43 @@ class ReviewFlow(Base):
         self.tick()
         self.assertEqual(len(self.posts()), 3)
 
+    def test_ambiguous_review_post_does_not_repeat_the_review(self):
+        self.review_statuses = [502]
+        self.review_store_on_error = True
+        self.model()
+        self.assertEqual([o.kind for o in self.tick()], ["retry_later"])
+        self.assertEqual(len(self.reviews), 1)
+        self.assertNotIn("review_id", self.state().get(REPO, 5, SHA))
+        self.assertEqual([o.kind for o in self.tick()], ["skipped_seen"])
+        self.assertEqual(len(self.orr.requests), 1)
+        self.assertEqual(len(self.review_posts), 1)
+        self.assertEqual(len(self.reviews), 1)
+        self.assertEqual([c["external_id"] for c in self.checks], ["review"])
+        rec = self.state().get(REPO, 5, SHA)
+        self.assertEqual((rec["kind"], rec["review_id"], rec["check_run_id"]), ("review", 900, 1000))
+        self.assertIn("summary was not recorded locally", self.checks[0]["output"]["summary"])
+        self.assertIn("deepseek-review:kind=review", self.checks[0]["output"]["summary"])
+        self.assertIn("review recovered", self.log_text())
+        self.tick()  # and nothing more after that
+        self.assertEqual((len(self.orr.requests), len(self.review_posts), len(self.checks)), (1, 1, 1))
+
+    def test_state_write_failure_after_review_does_not_repeat_the_review(self):
+        real = State.record
+
+        def flaky(st, repo, pr, sha, **fields):
+            if "review_id" in fields:
+                raise OSError("disk full")
+            return real(st, repo, pr, sha, **fields)
+
+        self.model()
+        with mock.patch.object(State, "record", flaky):
+            self.assertEqual([o.kind for o in self.tick()], ["retry_later"])
+        self.assertEqual(len(self.reviews), 1)
+        self.assertEqual([o.kind for o in self.tick()], ["skipped_seen"])
+        self.assertEqual(len(self.orr.requests), 1)
+        self.assertEqual(len(self.review_posts), 1)
+        self.assertEqual([c["external_id"] for c in self.checks], ["review"])
+
     def test_pending_check_not_reposted_if_github_already_has_it(self):
         self.model()
         self.tick()
@@ -307,8 +350,8 @@ class StaleGuard(Base):
         outs = self.tick()
         self.assertEqual([o.kind for o in outs], ["discarded_stale"])
         self.assertEqual(self.posts(), [])
-        self.assertIsNone(self.state().get(REPO, 5, SHA))
-        self.assertEqual(self.state().attempts(REPO, 5, SHA), 0)
+        self.assertFalse(self.state().seen(REPO, 5, SHA))  # nothing recorded, only the attempt counted
+        self.assertEqual(self.state().attempts(REPO, 5, SHA), 1)
 
     def test_task_left_ready_discarded(self):
         def handler(req):
@@ -318,7 +361,8 @@ class StaleGuard(Base):
         outs = self.tick()
         self.assertEqual([o.kind for o in outs], ["discarded_stale"])
         self.assertEqual(self.posts(), [])
-        self.assertIsNone(self.state().get(REPO, 5, SHA))
+        self.assertFalse(self.state().seen(REPO, 5, SHA))
+        self.assertEqual(self.state().attempts(REPO, 5, SHA), 1)  # a discard on the same SHA uses one attempt
 
 
 class Skips(Base):
@@ -331,6 +375,23 @@ class Skips(Base):
         self.assertEqual(self.orr.requests, [])
         self.assertEqual(self.posts(), ["check-runs"])
         self.assertEqual(self.post_bodies("check-runs")[0]["external_id"], "skip:round_cap")
+
+    def test_round_cap_survives_force_push(self):
+        # The reviewed SHAs are gone from the PR (rebase), but GitHub still holds our two reviews.
+        self.commits = [SHA]
+        for c in ("c1" * 20, "c2" * 20):
+            self.reviews.append({"id": 1, "commit_id": c, "user": {"login": "dsr-test[bot]", "type": "Bot"}})
+        outs = self.tick()
+        self.assertEqual([o.kind for o in outs], ["round_cap"])
+        self.assertEqual(self.orr.requests, [])
+
+    def test_round_cap_counts_local_review_records(self):
+        # Neither a check run nor a review is visible on GitHub, but state remembers two reviewed SHAs.
+        st = self.state()
+        st.record(REPO, 5, "c1" * 20, kind="review")
+        st.record(REPO, 5, "c2" * 20, kind="review")
+        self.assertEqual([o.kind for o in self.tick()], ["round_cap"])
+        self.assertEqual(self.orr.requests, [])
 
     def test_skip_checks_do_not_count_as_rounds(self):
         self.commits = ["c1" * 20, "c2" * 20, SHA]
@@ -396,6 +457,26 @@ class Failures(Base):
         n = len(self.orr.requests)
         self.assertEqual([o.kind for o in self.tick()], ["skipped_seen"])
         self.assertEqual(len(self.orr.requests), n)
+
+    def test_non_api_failure_after_model_is_bounded(self):
+        self.model(n=3)
+        with mock.patch("dsr.tick.place", side_effect=RuntimeError("boom")):
+            kinds = [self.tick()[0].kind for _ in range(4)]
+        self.assertEqual(kinds, ["retry_later", "retry_later", "retry_later", "failed"])
+        self.assertEqual(len(self.orr.requests), 3)
+        self.assertEqual(self.state().attempts(REPO, 5, SHA), 4)
+        self.assertEqual(self.posts(), ["check-runs"])
+        self.assertEqual(self.post_bodies("check-runs")[0]["external_id"], "skip:failed")
+        self.assertEqual([o.kind for o in self.tick()], ["skipped_seen"])
+        self.assertEqual(len(self.orr.requests), 3)
+
+    def test_ctx_repr_hides_secrets(self):
+        ctx = make_ctx()
+        self.assertTrue(ensure_secrets(ctx))
+        self.assertEqual(ctx.openrouter_key, KEY)
+        text = repr(ctx)
+        self.assertNotIn(KEY, text)
+        self.assertNotIn("sk-or-TESTKEY", text)
 
     def test_review_post_failure_counts_attempt(self):
         self.review_statuses = [500]
