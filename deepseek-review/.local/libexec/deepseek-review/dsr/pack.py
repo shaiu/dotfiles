@@ -8,11 +8,12 @@ else is withheld: it is not in `diff`, not fetched, and only its path is listed.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Mapping, Optional
 
 from .diff import UNPARSEABLE, FileDiff, egress_allowed
 
 RULES_PATH = "CLAUDE.md"  # repo root only; never a nested CLAUDE.md
+REGULAR_MODES = ("100644", "100755")  # anything else (symlink, submodule) is not the file's own text
 
 
 @dataclass
@@ -50,6 +51,7 @@ def build_pack(
     budget_tokens: int,
     neighbors: int = 0,
     max_file_bytes: int = 100_000,
+    file_modes: Optional[Mapping[str, str]] = None,
 ) -> Pack:
     """Build the pack for one PR.
 
@@ -57,6 +59,12 @@ def build_pack(
     for a withheld path. Budget (tokens = chars // 4 over diff + rules +
     files): drop full texts largest first, then the rules; if the diff alone
     still exceeds the budget, `too_large` is set.
+
+    `file_modes` is `{path: git mode}` of the head tree. When given, a changed
+    file (other than a deleted one) whose mode is missing or not a regular file
+    is withheld, because a diff header cannot show a pure rename of a symlink and
+    fetching a symlink returns its target's text. Root CLAUDE.md is fetched only
+    when it is a regular file. `None` skips this check (unit tests).
     """
     if neighbors != 0:
         raise NotImplementedError("neighbors > 0 is not implemented")
@@ -67,9 +75,14 @@ def build_pack(
         if fd.path == UNPARSEABLE:
             withheld.add(UNPARSEABLE)
             continue
+        kind_ok = (
+            file_modes is None
+            or fd.status == "deleted"
+            or file_modes.get(fd.path) in REGULAR_MODES
+        )
         path_ok = egress_allowed(fd.path, repo_deny)
         old_ok = fd.old_path is None or egress_allowed(fd.old_path, repo_deny)
-        if fd.binary or fd.special or not path_ok or not old_ok:
+        if fd.binary or fd.special or not kind_ok or not path_ok or not old_ok:
             withheld.add(fd.path)
             if fd.old_path is not None:
                 withheld.add(fd.old_path)  # a withheld rename lists both of its paths
@@ -93,7 +106,9 @@ def build_pack(
         text = _decode(fetch(fd.path), max_file_bytes)
         if text is not None:
             files[fd.path] = text
-    rules = _decode(fetch(RULES_PATH), None)
+    rules = None
+    if file_modes is None or file_modes.get(RULES_PATH) in REGULAR_MODES:
+        rules = _decode(fetch(RULES_PATH), None)
 
     # Largest first; path breaks ties so the result is deterministic.
     for path in sorted(files, key=lambda p: (-len(files[p]), p)):

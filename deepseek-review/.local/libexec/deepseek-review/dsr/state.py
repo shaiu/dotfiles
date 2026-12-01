@@ -18,7 +18,7 @@ from typing import Any, Dict, Iterator, List, Optional
 LOG_NAME = "log.jsonl"
 LOCK_NAME = "tick.lock"
 # A record holding only these keys means "tried, not yet done" (see State.seen).
-_BOOKKEEPING = {"attempts", "ts"}
+_BOOKKEEPING = {"attempts", "ts", "discard_ready_at"}
 
 
 def log_event(state_dir: Path, event: Dict[str, Any]) -> None:

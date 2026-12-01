@@ -14,6 +14,7 @@ from unittest import mock
 from urllib.parse import unquote
 
 from dsr.cli import main
+from dsr.diff import parse_diff
 from dsr.state import State, tick_lock
 from dsr.tick import ensure_secrets, make_ctx, run_tick
 from fakes import FakeGitHub, FakeOpenRouter, completion
@@ -80,6 +81,7 @@ class Base(unittest.TestCase):
         self.head_shas, self.pr_state, self.pull_calls = [SHA], "open", 0
         self.commits = [SHA]
         self.reviews, self.review_store_on_error = [], False
+        self.tree_modes, self.tree_truncated, self.tree_calls = {}, False, 0
         self.files = {"src/a.ts": b"const a = 1;\nconst d = 4;\n"}
         self.gh = FakeGitHub()
         self.gh.__enter__()
@@ -105,9 +107,9 @@ class Base(unittest.TestCase):
     def write_config(self):
         (self.cfgdir / "config.json").write_text(json.dumps(self.config))
 
-    def set_task_state(self, state, repo=REPO, number=5):
+    def set_task_state(self, state, repo=REPO, number=5, ready_at=1000):
         (self.tasks / "s1.json").write_text(json.dumps({"tasks": [
-            {"id": 1, "state": state, "ready_at": 1000, "pr": {"number": number, "repo": repo}}]}))
+            {"id": 1, "state": state, "ready_at": ready_at, "pr": {"number": number, "repo": repo}}]}))
 
     def write_security(self, locked=False, app_b64=None):
         root = Path(self.tasks).parent
@@ -159,7 +161,18 @@ class Base(unittest.TestCase):
                 return 200, self.files[path], {"Content-Type": "text/plain"}
             return 404, {"message": "nf"}
 
+        def get_tree(req):
+            # Every file a test serves or touches in its diff is a regular file, unless tree_modes says otherwise.
+            self.tree_calls += 1
+            paths = set(self.files) | {fd.path for fd in parse_diff(self.diff_text) if fd.status != "deleted"}
+            modes = {p: "100644" for p in paths}
+            modes.update(self.tree_modes)
+            return 200, {"truncated": self.tree_truncated,
+                         "tree": [{"path": p, "mode": m, "type": "commit" if m == "160000" else "blob"}
+                                  for p, m in sorted(modes.items())]}
+
         self.gh.on("GET", r"/app", (200, {"slug": "dsr-test"}))
+        self.gh.on("GET", R + r"/git/trees/[0-9a-f]+", get_tree)
         self.gh.on("GET", R + r"/pulls/\d+", get_pull)
         self.gh.on("GET", R + r"/pulls/\d+/reviews", lambda req: (200, list(self.reviews)))
         self.gh.on("GET", R + r"/pulls/\d+/commits", lambda req: (200, [{"sha": s} for s in self.commits]))
@@ -350,8 +363,8 @@ class StaleGuard(Base):
         outs = self.tick()
         self.assertEqual([o.kind for o in outs], ["discarded_stale"])
         self.assertEqual(self.posts(), [])
-        self.assertFalse(self.state().seen(REPO, 5, SHA))  # nothing recorded, only the attempt counted
-        self.assertEqual(self.state().attempts(REPO, 5, SHA), 1)
+        self.assertFalse(self.state().seen(REPO, 5, SHA))  # nothing recorded
+        self.assertEqual(self.state().attempts(REPO, 5, SHA), 1)  # head moved: the attempt stays (new SHA next)
 
     def test_task_left_ready_discarded(self):
         def handler(req):
@@ -361,8 +374,39 @@ class StaleGuard(Base):
         outs = self.tick()
         self.assertEqual([o.kind for o in outs], ["discarded_stale"])
         self.assertEqual(self.posts(), [])
-        self.assertFalse(self.state().seen(REPO, 5, SHA))
-        self.assertEqual(self.state().attempts(REPO, 5, SHA), 1)  # a discard on the same SHA uses one attempt
+        self.assertFalse(self.state().seen(REPO, 5, SHA))  # the refund record is bookkeeping only
+        self.assertEqual(self.state().attempts(REPO, 5, SHA), 0)  # the discard refunded its attempt
+        self.assertEqual(self.state().get(REPO, 5, SHA)["discard_ready_at"], 1000)
+
+    def leave_ready_during_model(self, ready_at):
+        """Queue a model reply that flips the task out of ready, as Shepherdr would."""
+        self.set_task_state("ready", ready_at=ready_at)
+
+        def handler(req):
+            self.set_task_state("in_progress", ready_at=ready_at)
+            return 200, completion(model_doc(), usage=USAGE)
+        self.orr.responses.append(handler)
+
+    def test_discards_with_distinct_ready_at_never_become_a_failed_verdict(self):
+        for i in range(3):
+            self.leave_ready_during_model(1000 + i)
+            self.assertEqual([o.kind for o in self.tick()], ["discarded_stale"])
+        self.assertEqual(self.state().attempts(REPO, 5, SHA), 0)
+        self.set_task_state("ready", ready_at=2000)
+        self.model()
+        self.assertEqual([o.kind for o in self.tick()], ["reviewed"])
+        self.assertEqual(len(self.orr.requests), 4)
+        self.assertNotIn("skip:failed", [c["external_id"] for c in self.checks])
+
+    def test_repeated_discards_with_identical_ready_at_are_bounded(self):
+        for _ in range(4):  # one refund per ready_at, so the first is free and 3 more use attempts
+            self.leave_ready_during_model(1000)
+            self.assertEqual([o.kind for o in self.tick()], ["discarded_stale"])
+        self.assertEqual(len(self.orr.requests), 4)
+        self.set_task_state("ready", ready_at=1000)  # the same Ready again: no more refunds
+        self.assertEqual([o.kind for o in self.tick()], ["failed"])
+        self.assertEqual(len(self.orr.requests), 4)
+        self.assertEqual(self.post_bodies("check-runs")[0]["external_id"], "skip:failed")
 
 
 class Skips(Base):
@@ -511,7 +555,7 @@ class Failures(Base):
         self.assertIn("pr_error", self.log_text())
 
     def test_bad_deny_globs_are_a_config_error(self):
-        for pat in ("agent/{a,b}", "agent/[tT]emplate", "x}", "x]"):
+        for pat in ("agent/{a,b}", "agent/[tT]emplate", "x}", "x]", "", "/", "//", "  "):
             self.config["deny"] = {"shaiu/ausie": [pat]}
             self.write_config()
             self.assertIsNone(make_ctx(), pat)
@@ -651,6 +695,48 @@ class Cli(Base):
         code, out, _ = self.run_main(["status"])
         self.assertEqual(code, 0)
         self.assertIn("month", out.lower())
+
+
+class FileKind(Base):
+    """The file kind comes from the head tree, because a diff header cannot show a pure rename of a symlink."""
+
+    def test_pure_rename_of_a_symlink_is_withheld_and_never_fetched(self):
+        self.diff_text = ("diff --git a/src/a.ts b/src/b.ts\nsimilarity index 100%\n"
+                          "rename from src/a.ts\nrename to src/b.ts\n")
+        self.files = {"src/b.ts": b"DENIED-TARGET-TEXT\n"}
+        self.tree_modes = {"src/b.ts": "120000"}
+        outs = self.tick()
+        self.assertEqual([o.kind for o in outs], ["nothing_reviewable"])
+        self.assertEqual(self.orr.requests, [])
+        self.assertEqual([r for r in self.gh.requests if "/contents/" in r["path"]], [])
+
+    def test_symlinked_root_claude_md_is_not_sent(self):
+        self.files = {"src/a.ts": b"const a = 1;\nconst d = 4;\n", "CLAUDE.md": b"RULES-FROM-SYMLINK-TARGET\n"}
+        self.tree_modes = {"CLAUDE.md": "120000"}
+        self.model()
+        self.assertEqual([o.kind for o in self.tick()], ["reviewed"])
+        self.assertNotIn("RULES-FROM-SYMLINK-TARGET", json.dumps(self.orr.requests[0]["body"]))
+        self.assertEqual([r for r in self.gh.requests if r["path"].endswith("/contents/CLAUDE.md")], [])
+
+    def test_regular_root_claude_md_is_still_sent(self):
+        self.files = {"src/a.ts": b"const a = 1;\nconst d = 4;\n", "CLAUDE.md": b"RULES-OK\n"}
+        self.model()
+        self.tick()
+        self.assertIn("RULES-OK", json.dumps(self.orr.requests[0]["body"]))
+
+    def test_truncated_tree_fails_closed(self):
+        self.tree_truncated = True
+        self.files = {"src/a.ts": b"x\n", "CLAUDE.md": b"RULES\n"}
+        outs = self.tick()
+        self.assertEqual([o.kind for o in outs], ["nothing_reviewable"])
+        self.assertEqual(self.orr.requests, [])
+        self.assertEqual([r for r in self.gh.requests if "/contents/" in r["path"]], [])
+        self.assertEqual(self.post_bodies("check-runs")[0]["external_id"], "skip:nothing_reviewable")
+
+    def test_tree_fetched_once_per_review(self):
+        self.model()
+        self.tick()
+        self.assertEqual(self.tree_calls, 1)
 
 
 class Egress(Base):

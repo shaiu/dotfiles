@@ -304,6 +304,33 @@ class ClientTests(Base):
             ]))
             self.assertEqual(self.gh(fake).our_reviews(REPO, 3), [("c1", 1), ("c5", 6)])
 
+    def test_tree_modes(self):
+        tree = [
+            {"path": "src/a.ts", "mode": "100644", "type": "blob"},
+            {"path": "bin/run.sh", "mode": "100755", "type": "blob"},
+            {"path": "src/link.ts", "mode": "120000", "type": "blob"},
+            {"path": "vendor/sub", "mode": "160000", "type": "commit"},
+            {"path": "src", "mode": "040000", "type": "tree"},
+        ]
+        with FakeGitHub() as fake:
+            fake.on("GET", r"/repos/owner/name/git/trees/abc", (200, {"truncated": False, "tree": tree}))
+            out = self.gh(fake).tree_modes(REPO, "abc")
+            req = fake.requests_to("GET", r"/repos/owner/name/git/trees/abc")[0]
+        self.assertEqual(out, {"src/a.ts": "100644", "bin/run.sh": "100755", "src/link.ts": "120000"})
+        self.assertEqual(req["query"], {"recursive": ["1"]})
+
+    def test_tree_modes_truncated_is_none(self):
+        with FakeGitHub() as fake:
+            fake.on("GET", r"/repos/owner/name/git/trees/abc", (200, {"truncated": True, "tree": []}))
+            self.assertIsNone(self.gh(fake).tree_modes(REPO, "abc"))
+
+    def test_tree_modes_bad_shape_is_http_error(self):
+        with FakeGitHub() as fake:
+            fake.on("GET", r"/repos/owner/name/git/trees/abc", (200, {"nope": 1}))
+            with self.assertRaises(GitHubError) as cm:
+                self.gh(fake).tree_modes(REPO, "abc")
+        self.assertEqual(cm.exception.kind, "http")
+
     def test_create_check_run_payload(self):
         with FakeGitHub() as fake:
             fake.on("POST", r"/repos/owner/name/check-runs", (201, {"id": 555}))

@@ -73,6 +73,9 @@ def _validate(cfg: Config) -> None:
     # Braces and classes are not supported by glob_match and would fail open.
     if any(c in g for v in cfg.deny.values() for g in v for c in "{}[]"):
         raise ValueError("deny")
+    # An empty pattern or "/" means nothing sensible and must not silently deny or allow all.
+    if any(not g.strip("/").strip() for v in cfg.deny.values() for g in v):
+        raise ValueError("deny")
 
 
 def make_ctx() -> Optional[Ctx]:
@@ -170,8 +173,13 @@ def review_pr(
 
     Attempts: one is counted when the work starts (before the diff is fetched),
     so any failure after that, API or not, is bounded to MAX_ATTEMPTS model
-    calls per SHA. A "task left ready" discard on the same SHA therefore uses
-    one attempt too.
+    calls per SHA. A "task left ready" discard is not a failure: its attempt is
+    refunded once per `ready_at` (a new Ready is a fresh candidate), so the same
+    unchanged Ready that keeps being discarded is still bounded.
+
+    File kind: the head tree (`gh.tree_modes`) decides which changed files are
+    regular files. Symlinks and submodules are withheld; a truncated tree
+    withholds everything.
 
     GitHub is the source of truth for "was this SHA reviewed": a review we
     posted whose local record was lost (ambiguous 5xx, crash, disk error) is
@@ -281,21 +289,29 @@ def review_pr(
                 raise
             skip_kind = "too_large"
         if skip_kind is None:
-            pack = build_pack(
-                parse_diff(diff_text),
-                fetch=lambda path: gh.content(repo, path, sha),
-                repo_deny=cfg.deny.get(repo, []),
-                budget_tokens=cfg.budget_tokens,
-                neighbors=cfg.neighbors,
-            )
-            withheld = pack.withheld
-            if not pack.reviewable:
+            sections = parse_diff(diff_text)
+            modes = gh.tree_modes(repo, sha)  # once per review: the file kind comes from the head tree
+            if modes is None:
+                # Truncated tree: file kinds are unknown, so fail closed and withhold everything.
+                withheld = sorted({p for fd in sections for p in (fd.path, fd.old_path) if p})
                 skip_kind = "nothing_reviewable"
-            elif pack.too_large:
-                skip_kind = "too_large"  # pack.diff is populated but must never be sent
             else:
-                result = ask(pack, api_key=ctx.openrouter_key, model=cfg.model,
-                             base_url=ctx.openrouter_base, repo=repo, pr=pr, sha=sha)
+                pack = build_pack(
+                    sections,
+                    fetch=lambda path: gh.content(repo, path, sha),
+                    repo_deny=cfg.deny.get(repo, []),
+                    budget_tokens=cfg.budget_tokens,
+                    neighbors=cfg.neighbors,
+                    file_modes=modes,
+                )
+                withheld = pack.withheld
+                if not pack.reviewable:
+                    skip_kind = "nothing_reviewable"
+                elif pack.too_large:
+                    skip_kind = "too_large"  # pack.diff is populated but must never be sent
+                else:
+                    result = ask(pack, api_key=ctx.openrouter_key, model=cfg.model,
+                                 base_url=ctx.openrouter_base, repo=repo, pr=pr, sha=sha)
     except (ModelError, GitHubError) as e:
         if isinstance(e, GitHubError) and e.kind == "auth":
             raise
@@ -323,6 +339,13 @@ def review_pr(
     if again["state"] != "open" or again["head_sha"] != sha:
         return done(sha, "discarded_stale", detail="head moved", cost=result.cost)
     if task is not None and not still_ready(ctx.paths.shepherdr_tasks, task):
+        # A discard is not a failure (spec §5): give the attempt back, once per
+        # picked ready_at, so a new Ready is a fresh candidate but an unchanged
+        # one stays bounded.
+        rec = state.get(repo, pr, sha) or {}
+        if rec.get("discard_ready_at") != task.ready_at:
+            state.record(repo, pr, sha, attempts=max(0, state.attempts(repo, pr, sha) - 1),
+                         discard_ready_at=task.ready_at)
         return done(sha, "discarded_stale", detail="task left ready", cost=result.cost)
 
     # 7. the review, then record it at once

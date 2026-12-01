@@ -105,10 +105,14 @@ def egress_allowed(path: str, repo_deny: List[str]) -> bool:
             return False
     for pat in repo_deny or []:
         # gitignore style: "dir", "dir/" and "/dir" all deny everything under dir.
-        p = pat[1:] if pat.startswith("/") else pat
-        if glob_match(path, p, ignore_case=True):
-            return False
-        if glob_match(path, p.rstrip("/") + "/**", ignore_case=True):
+        # A pattern with no "/" in it (and no leading one) matches at any depth.
+        core = pat.strip("/")
+        if not core.strip():
+            return False  # an empty or "/" pattern is a mistake: fail closed
+        forms = [core, core + "/**"]
+        if not pat.startswith("/") and "/" not in core:
+            forms += ["**/" + core, "**/" + core + "/**"]
+        if any(glob_match(path, f, ignore_case=True) for f in forms):
             return False
     return True
 

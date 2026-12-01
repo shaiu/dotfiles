@@ -176,6 +176,34 @@ class PackTest(unittest.TestCase):
         p, _ = pack_for(rename("notes.md", "src/a.py"))
         self.assertEqual(p.withheld, ["notes.md", "src/a.py"])
 
+    def test_file_modes_withhold_pure_rename_of_symlink(self):
+        diff = ("diff --git a/src/a.ts b/src/b.ts\nsimilarity index 100%\n"
+                "rename from src/a.ts\nrename to src/b.ts\n") + mod("ok.py")
+        files = {"src/b.ts": b"DENIED", "ok.py": b"x = 1\n"}
+        p, rec = pack_for(diff, files, file_modes={"src/b.ts": "120000", "ok.py": "100644"})
+        self.assertEqual(p.withheld, ["src/a.ts", "src/b.ts"])
+        self.assertEqual([f.path for f in p.reviewable], ["ok.py"])
+        self.assertNotIn("src/b.ts", rec.calls)
+        self.assertNotIn("DENIED", p.diff)
+
+    def test_file_modes_missing_or_odd_withheld_regular_modes_kept(self):
+        diff = mod("exec.sh") + mod("reg.py") + mod("gone.py") + mod("sub.py") + deleted("del.py")
+        modes = {"exec.sh": "100755", "reg.py": "100644", "sub.py": "160000"}
+        p, rec = pack_for(diff, {k: b"x" for k in ("exec.sh", "reg.py", "gone.py", "sub.py")}, file_modes=modes)
+        self.assertEqual(p.withheld, ["gone.py", "sub.py"])
+        self.assertEqual(sorted(f.path for f in p.reviewable), ["del.py", "exec.sh", "reg.py"])
+        self.assertNotIn("gone.py", rec.calls)
+        self.assertNotIn("sub.py", rec.calls)
+
+    def test_file_modes_claude_md_fetched_only_when_regular(self):
+        for mode, expect in (("100644", "rule"), ("100755", "rule"), ("120000", None), (None, None)):
+            modes = {"a.py": "100644"}
+            if mode:
+                modes["CLAUDE.md"] = mode
+            p, rec = pack_for(mod("a.py"), {"CLAUDE.md": b"rule", "a.py": b"x"}, file_modes=modes)
+            self.assertEqual(p.rules, expect, mode)
+            self.assertEqual("CLAUDE.md" in rec.calls, expect is not None, mode)
+
     def test_symlinks_and_submodules_withheld_never_fetched(self):
         from test_diff import SUBMODULE, SYMLINK_INDEX, SYMLINK_MODE_CHANGE, SYMLINK_NEW
         files = {"src/link.ts": b"PERSONAL", "src/b.ts": b"PERSONAL", "src/c.ts": b"PERSONAL",

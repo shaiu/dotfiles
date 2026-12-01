@@ -379,6 +379,23 @@ class EgressTest(unittest.TestCase):
             self.assertTrue(egress_allowed("agent/templates/x.ts", [pat]), pat)
             self.assertTrue(egress_allowed("agent/other.ts", [pat]), pat)
 
+    def test_slashless_deny_globs_match_at_any_depth(self):
+        for pat in ("template", "template/"):
+            self.assertFalse(egress_allowed("agent/template/x.ts", [pat]), pat)
+            self.assertFalse(egress_allowed("template/x.ts", [pat]), pat)
+            self.assertFalse(egress_allowed("a/b/template/c/x.ts", [pat]), pat)
+            self.assertTrue(egress_allowed("agent/templates/x.ts", [pat]), pat)
+        self.assertFalse(egress_allowed("a/b/fixtures.ts", ["fixtures.ts"]))
+        # a leading slash anchors at the root, so it does not get the any-depth forms
+        self.assertFalse(egress_allowed("template/x.ts", ["/template"]))
+        self.assertTrue(egress_allowed("agent/template/x.ts", ["/template"]))
+        # a slash inside the pattern anchors it too
+        self.assertTrue(egress_allowed("x/agent/template/a.ts", ["agent/template"]))
+
+    def test_degenerate_deny_pattern_denies_everything(self):
+        for pat in ("", "/", "//"):
+            self.assertFalse(egress_allowed("src/a.ts", [pat]), repr(pat))
+
     def test_repo_deny_is_case_insensitive(self):
         self.assertFalse(egress_allowed("Agent/Template/x.ts", ["agent/template/**"]))
 

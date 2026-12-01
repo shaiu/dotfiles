@@ -250,6 +250,33 @@ class GitHub:
         status, _, raw = self._call(repo, "GET", url, route, accept="application/vnd.github.raw+json", statuses=(404,))
         return None if status == 404 else raw
 
+    def tree_modes(self, repo: str, sha: str) -> Optional[Dict[str, str]]:
+        """{path: git mode} of every blob at `sha`, or None when GitHub truncated the tree.
+
+        Symlinks are blobs with mode 120000; submodules are `commit` entries and
+        are left out, so a caller treats them as "not a regular file".
+        """
+        route = "GET /repos/{r}/git/trees/{sha}"
+        path = "/repos/%s/git/trees/%s?recursive=1" % (repo, urllib.parse.quote(sha, safe=""))
+        status, _, raw = self._call(repo, "GET", path, route)
+        doc = self._json(raw, status, route)
+        entries = doc.get("tree") if isinstance(doc, dict) else None
+        if not isinstance(entries, list):
+            raise GitHubError("http", status, route)
+        if doc.get("truncated") is True:
+            return None
+        modes: Dict[str, str] = {}
+        for e in entries:
+            if not isinstance(e, dict):
+                raise GitHubError("http", status, route)
+            if e.get("type") != "blob":
+                continue
+            p, m = e.get("path"), e.get("mode")
+            if not isinstance(p, str) or not isinstance(m, str):
+                raise GitHubError("http", status, route)
+            modes[p] = m
+        return modes
+
     def our_check_runs(self, repo: str, sha: str) -> List[Dict[str, Any]]:
         route = "GET /repos/{r}/commits/{sha}/check-runs"
         path = "/repos/%s/commits/%s/check-runs?check_name=%s&per_page=100" % (
