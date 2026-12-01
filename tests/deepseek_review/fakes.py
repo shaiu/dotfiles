@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,9 +11,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def handle_error(self, request, client_address):  # noqa: D401
-        # A client that timed out and hung up must not spray tracebacks.
-        pass
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.handler_errors = []
+
+    def handle_error(self, request, client_address):
+        # A client that timed out and hung up must not spray tracebacks, but any
+        # other handler exception (e.g. a response callable that raises) is
+        # kept and re-raised by FakeOpenRouter.__exit__.
+        exc = sys.exc_info()[1]
+        if not isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+            self.handler_errors.append(exc)
 
 
 class FakeOpenRouter:
@@ -21,8 +30,9 @@ class FakeOpenRouter:
     `.url` is the base URL (the client posts to `{url}/chat/completions`).
     `.requests` holds one dict per call: {"path", "headers" (lower-cased keys),
     "body" (parsed JSON, or None if it did not parse)}.
-    `.responses` is a deque; each item is `(status, body_dict_or_str)` or a
-    callable `(request) -> (status, body)`. An empty queue answers 500.
+    `.responses` is a deque; each item is `(status, body_dict_or_str)` or
+    `(status, body, headers_dict)`, or a callable `(request) -> that tuple`.
+    An exception raised by a callable is re-raised from `__exit__`. An empty queue answers 500.
     """
 
     def __init__(self):
@@ -60,11 +70,13 @@ class FakeOpenRouter:
                     "headers": {k.lower(): v for k, v in self.headers.items()},
                     "body": body,
                 }
-                status, payload = outer._next(request)
+                status, payload, *extra = outer._next(request)
                 data = payload if isinstance(payload, str) else json.dumps(payload)
                 data = data.encode("utf-8")
                 try:
                     self.send_response(status)
+                    for k, v in (extra[0] if extra else {}).items():
+                        self.send_header(k, v)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
@@ -82,6 +94,8 @@ class FakeOpenRouter:
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(5)
+        if self._server.handler_errors:
+            raise self._server.handler_errors[0]
         return False
 
 

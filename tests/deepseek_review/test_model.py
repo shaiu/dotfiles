@@ -13,6 +13,7 @@ from dsr.model import (
     ask,
     build_messages,
 )
+from dsr.diff import FileDiff
 from dsr.pack import Pack
 from fakes import FakeOpenRouter, completion
 
@@ -156,6 +157,8 @@ class Parsing(unittest.TestCase):
             entry(line="x"),
             entry(line=0),
             entry(line=True),
+            entry(line="\u00b2"),  # superscript two: str.isdigit() but not int()-able
+            entry(line="\u0663"),  # Arabic-Indic digit
             entry(title=""),
             entry(title=5),
             entry(file=""),
@@ -172,6 +175,44 @@ class Parsing(unittest.TestCase):
                 Finding("src/c.ts", 2, "blocker", "T", "B"),
             ],
         )
+
+    def test_non_ascii_digit_lines_are_dropped_not_raised(self):
+        for bad in ("\u00b2", "\u0663", "\u2467", "4\u00b2"):
+            with FakeOpenRouter() as fake:
+                fake.responses.append((200, completion(good([entry(line=bad)]))))
+                res = run(fake)
+            self.assertEqual(res.findings, [], bad)
+
+    def test_real_a_and_b_directories_are_kept(self):
+        p = pack(files={"a/x.py": "x", "b/y.py": "y", "src/a.ts": "z"})
+        p.reviewable = [FileDiff("a/x.py", None, "added", False, ""), FileDiff("b/y.py", None, "added", False, "")]
+        entries = [
+            entry(file="a/x.py", title="1"),
+            entry(file="b/y.py", title="2"),
+            entry(file="b/a/x.py", title="3"),  # diff-style prefix on a real a/ dir
+            entry(file="./a/x.py", title="4"),
+            entry(file=" a/x.py ", title="5"),
+        ]
+        with FakeOpenRouter() as fake:
+            fake.responses.append((200, completion(good(entries))))
+            res = run(fake, p)
+        self.assertEqual([f.file for f in res.findings], ["a/x.py", "b/y.py", "a/x.py", "a/x.py", "a/x.py"])
+
+    def test_unicode_escaped_path_is_decoded_when_reviewable(self):
+        path = "src/\u05e9\u05dc\u05d5\u05dd.ts"  # Hebrew, as real characters
+        p = pack(files={path: "x"})
+        escaped = path.encode("ascii", "backslashreplace").decode()
+        self.assertIn("\\u05e9", escaped)
+        with FakeOpenRouter() as fake:
+            fake.responses.append(
+                (200, completion(good([entry(file=escaped), entry(file="b/" + escaped, title="2"),
+                                       entry(file="src/\\u05e9x.ts", title="3")])))
+            )
+            res = run(fake, p)
+            user = fake.requests[0]["body"]["messages"][1]["content"]
+        self.assertEqual([f.file for f in res.findings][:2], [path, path])
+        self.assertEqual(res.findings[2].file, "src/\\u05e9x.ts")  # not reviewable: untouched
+        self.assertIn(escaped, user)  # the model was shown the JSON-encoded form
 
     def test_cut_to_ten(self):
         entries = [entry(line=i + 1, title="t%d" % i) for i in range(15)]
@@ -313,6 +354,36 @@ class Errors(unittest.TestCase):
         err = cm.exception
         self.assertNotIn(KEY, repr(vars(err)))
         self.assertIsNone(err.__cause__)
+
+    def test_redirect_is_not_followed_and_key_not_forwarded(self):
+        with FakeOpenRouter() as other, FakeOpenRouter() as fake:
+            other.responses.append((200, completion(good())))
+            fake.responses.append(
+                (302, "moved", {"Location": other.url + "/chat/completions"})
+            )
+            for code in (301, 303, 307, 308):
+                fake.responses.append((code, "moved", {"Location": other.url + "/x"}))
+            with self.assertRaises(ModelError) as cm:
+                run(fake)
+            self.assertEqual((cm.exception.kind, cm.exception.status), ("http", 302))
+            for code in (301, 303, 307, 308):
+                with self.assertRaises(ModelError) as cm:
+                    run(fake)
+                self.assertEqual((cm.exception.kind, cm.exception.status), ("http", code))
+            self.assertEqual(len(fake.requests), 5)
+            self.assertEqual(other.requests, [])
+
+    def test_failing_response_callable_surfaces_from_exit(self):
+        def boom(req):
+            raise RuntimeError("callable exploded")
+
+        with self.assertRaises(RuntimeError) as cm:
+            with FakeOpenRouter() as fake:
+                fake.responses.append(boom)
+                with self.assertRaises(ModelError) as inner:
+                    run(fake)
+                self.assertEqual(inner.exception.kind, "network")
+        self.assertIn("callable exploded", str(cm.exception))
 
     def test_callable_response(self):
         seen = []

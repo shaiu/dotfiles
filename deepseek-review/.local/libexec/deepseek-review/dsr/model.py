@@ -14,7 +14,7 @@ import secrets
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .pack import Pack
 
@@ -94,8 +94,10 @@ Severity:
 - major: this should be fixed before merge.
 - minor: worth knowing, but not worth blocking on.
 
-For each finding give the file path exactly as it appears in the diff, and \
+For each finding give `file`, the path exactly as it appears in the diff, and \
 `line`: a line number on the new side of the diff (the file after the change). \
+File paths are shown to you JSON-encoded (non-ASCII characters appear as \
+\\uXXXX escapes); `file` must be the decoded, real path, with no a/ or b/ prefix. \
 Report at most 10 findings, the most important first. If you find nothing \
 real, return an empty findings list. Keep each body short and concrete: what \
 is wrong, why, and how to fix it.
@@ -157,6 +159,16 @@ def build_messages(
     ]
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: it would resend the Authorization header."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def _post(url: str, api_key: str, payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
     """POST and return the parsed JSON body. Raises ModelError on any failure."""
     req = urllib.request.Request(
@@ -169,7 +181,7 @@ def _post(url: str, api_key: str, payload: Dict[str, Any], timeout: float) -> Di
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as e:
         status = e.code
@@ -210,14 +222,47 @@ def _line(v: Any) -> Optional[int]:
         return None
     if isinstance(v, int):
         n = v
-    elif isinstance(v, str) and v.strip().isdigit():
+    elif isinstance(v, str) and re.fullmatch(r"[0-9]+", v.strip()):  # ASCII only
         n = int(v.strip())
     else:
         return None
     return n if n >= 1 else None
 
 
-def _normalise(entry: Any) -> Optional[Finding]:
+def _decode_escapes(path: str) -> Optional[str]:
+    """Decode literal \\uXXXX escapes in a path, or None if there are none or it fails."""
+    if "\\u" not in path:
+        return None
+    try:
+        decoded = json.loads('"%s"' % path)
+    except ValueError:
+        return None
+    return decoded if isinstance(decoded, str) else None
+
+
+def _resolve_file(raw: str, reviewable: Set[str]) -> str:
+    """Map the model's `file` onto a reviewable path where it can.
+
+    A raw path that is itself reviewable is kept as is (a real top-level
+    directory may be called `a` or `b`). Otherwise try the JSON-escape-decoded
+    form, then the form with one leading `a/`, `b/` or `./` removed.
+    """
+    raw = raw.strip()
+    stripped = raw
+    for prefix in ("b/", "a/", "./"):
+        if raw.startswith(prefix):
+            stripped = raw[len(prefix):]
+            break
+    for cand in (raw, stripped):
+        if cand in reviewable:
+            return cand
+        dec = _decode_escapes(cand)
+        if dec is not None and dec in reviewable:
+            return dec
+    return stripped
+
+
+def _normalise(entry: Any, reviewable: Set[str]) -> Optional[Finding]:
     if not isinstance(entry, dict):
         return None
     file, title, body = entry.get("file"), entry.get("title"), entry.get("body")
@@ -227,21 +272,18 @@ def _normalise(entry: Any) -> Optional[Finding]:
     if not isinstance(sev, str) or line is None:
         return None
     sev = sev.strip().lower()
-    for prefix in ("b/", "a/", "./"):
-        if file.startswith(prefix):
-            file = file[len(prefix):]
-            break
-    if sev not in SEVERITIES or not file.strip() or not title.strip():
+    file = _resolve_file(file, reviewable)
+    if sev not in SEVERITIES or not file or not title.strip():
         return None
     return Finding(file, line, sev, title, body)
 
 
-def _parse(doc: Any) -> Tuple[List[Finding], str]:
+def _parse(doc: Any, reviewable: Set[str]) -> Tuple[List[Finding], str]:
     if not isinstance(doc, dict) or not isinstance(doc.get("findings"), list):
         raise ModelError("invalid_output")
     findings: List[Finding] = []
     for entry in doc["findings"]:
-        f = _normalise(entry)
+        f = _normalise(entry, reviewable)
         if f is not None:
             findings.append(f)
             if len(findings) == MAX_FINDINGS:
@@ -281,6 +323,7 @@ def ask(
         "json_schema": {"name": "review", "strict": True, "schema": RESPONSE_SCHEMA},
     }
     response_format = schema_format
+    reviewable = {fd.path for fd in pack.reviewable} | set(pack.files)
     invalid_seen = False
     while True:
         payload = {
@@ -292,7 +335,7 @@ def ask(
         }
         try:
             body = _post(url, api_key, payload, timeout)
-            findings, summary = _parse(_content_json(body))
+            findings, summary = _parse(_content_json(body), reviewable)
         except ModelError as e:
             if e.kind == "http" and e.status == 400 and response_format is schema_format:
                 # The routed provider rejects json_schema: use JSON mode for the
