@@ -136,6 +136,8 @@ _REPLY_NOTE = (
     "For each one, either fix it and reply inline \"Fixed in `<sha>`\", or reply "
     "inline with one line on why not. "
 )
+# Same sentence for the mixed shape, where "each one" must not cover the listed findings.
+_REPLY_NOTE_MIXED = _REPLY_NOTE.replace("For each one,", "For each inline one,")
 _OFF_DIFF_INTRO = (
     "Not on a changed line, so these have no inline thread. "
     "For each, either fix it or say why not, in one PR comment:"
@@ -157,7 +159,7 @@ def review_body(placed: Placed, sha: str) -> str:
         text = "%s, inline below. %s%s" % (head, _REPLY_NOTE, _MINOR_NOTE)
     elif placed.inline:
         text = "%s: %d inline below, %d listed at the end of this review. %s%s" % (
-            head, len(placed.inline), n_off, _REPLY_NOTE, _MINOR_NOTE)
+            head, len(placed.inline), n_off, _REPLY_NOTE_MIXED, _MINOR_NOTE)
     else:
         text = "%s, listed at the end of this review. %s" % (head, _MINOR_NOTE)
     if placed.off_diff:

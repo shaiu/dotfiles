@@ -103,13 +103,16 @@ class RenderTests(unittest.TestCase):
         off = fnd(file="src/a.ts", line=9, sev="major", title="offt", body="offb")
         body = review_body(Placed(inline=[fnd()], off_diff=[off], minor=[]), "abc1234")
         self.assertIn("2 must-fix findings: 1 inline below, 1 listed at the end of this review.", body)
-        self.assertIn("either fix it and reply inline", body)  # the §5 sentence stays intact
+        self.assertIn("For each inline one, either fix it and reply inline", body)
+        self.assertNotIn("For each one,", body)
         self.assertIn("Minor notes are in the `deepseek-review` check; they need no action or reply.", body)
         self.assertEqual(body.count(OFF_INTRO), 1)
         self.assertNotIn("These could not be attached", body)
         self.assertNotIn("reply to the ones listed here", body)
         self.assertNotIn("must-fix findings, inline below", body)
         plain = review_body(Placed(inline=[fnd()], off_diff=[], minor=[]), "abc1234")
+        self.assertIn('For each one, either fix it and reply inline "Fixed in `<sha>`", or reply inline '
+                      "with one line on why not.", plain)  # spec §5 verbatim
         self.assertNotIn("PR comment", plain)
         self.assertNotIn("listed at the end", plain)
 
