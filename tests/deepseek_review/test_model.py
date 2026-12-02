@@ -299,6 +299,62 @@ class Retries(unittest.TestCase):
         self.assertEqual(cm.exception.kind, "invalid_output")
 
 
+class Spend(unittest.TestCase):
+    """Every paid response counts, not only the last one."""
+
+    def test_retry_after_invalid_output_sums_both_calls(self):
+        with FakeOpenRouter() as fake:
+            fake.responses.append((200, completion("not json", usage={
+                "cost": 0.002, "prompt_tokens": 100, "completion_tokens": 7})))
+            fake.responses.append((200, completion(good(), usage={
+                "cost": 0.003, "prompt_tokens": 110, "completion_tokens": 20})))
+            res = run(fake)
+        self.assertAlmostEqual(res.cost, 0.005)
+        self.assertEqual((res.tokens_in, res.tokens_out), (210, 27))
+
+    def test_400_fallback_sums_only_responses_that_were_received(self):
+        with FakeOpenRouter() as fake:
+            fake.responses.append((400, {"error": "schema unsupported"}))
+            fake.responses.append((200, completion("not json", usage={"cost": 0.002})))
+            fake.responses.append((200, completion(good(), usage={"cost": 0.004})))
+            res = run(fake)
+        self.assertAlmostEqual(res.cost, 0.006)
+
+    def test_missing_usage_on_one_call_keeps_the_rest(self):
+        with FakeOpenRouter() as fake:
+            fake.responses.append((200, completion("not json")))
+            fake.responses.append((200, completion(good(), usage={
+                "cost": 0.004, "prompt_tokens": 5, "completion_tokens": 6})))
+            res = run(fake)
+        self.assertAlmostEqual(res.cost, 0.004)
+        self.assertEqual((res.tokens_in, res.tokens_out), (5, 6))
+
+    def test_error_after_paid_calls_carries_their_cost(self):
+        with FakeOpenRouter() as fake:
+            fake.responses.append((200, completion("not json", usage={"cost": 0.002})))
+            fake.responses.append((200, completion("still not json", usage={"cost": 0.003})))
+            with self.assertRaises(ModelError) as cm:
+                run(fake)
+        self.assertEqual(cm.exception.kind, "invalid_output")
+        self.assertAlmostEqual(cm.exception.cost, 0.005)
+
+    def test_error_after_a_paid_call_then_http_failure_carries_cost(self):
+        with FakeOpenRouter() as fake:
+            fake.responses.append((200, completion("not json", usage={"cost": 0.002})))
+            fake.responses.append((500, "boom"))
+            with self.assertRaises(ModelError) as cm:
+                run(fake)
+        self.assertEqual(cm.exception.kind, "http")
+        self.assertAlmostEqual(cm.exception.cost, 0.002)
+
+    def test_error_with_nothing_paid_has_no_cost(self):
+        with FakeOpenRouter() as fake:
+            fake.responses.append((500, "boom"))
+            with self.assertRaises(ModelError) as cm:
+                run(fake)
+        self.assertIsNone(cm.exception.cost)
+
+
 class Errors(unittest.TestCase):
     def test_http_500_raises_without_retry(self):
         with FakeOpenRouter() as fake:

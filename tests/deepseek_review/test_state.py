@@ -94,6 +94,19 @@ class StateTests(unittest.TestCase):
         self.assertTrue(s.seen("a/b", 1, "s"))
         self.assertEqual(s.attempts("a/b", 1, "s"), 2)   # merge keeps attempts
 
+    def test_add_cost_sums_per_sha_and_is_bookkeeping(self):
+        s = State(self.path)
+        self.assertEqual(s.add_cost("a/b", 1, "s", 0.25), 0.25)
+        self.assertEqual(s.add_cost("a/b", 1, "s", 0.5), 0.75)
+        self.assertEqual(s.add_cost("a/b", 1, "s", None), 0.75)  # unknown cost adds nothing
+        self.assertIsNone(s.add_cost("a/b", 2, "t", None))  # and creates no record
+        self.assertIsNone(s.get("a/b", 2, "t"))
+        self.assertEqual(State(self.path).get("a/b", 1, "s")["cost"], 0.75)
+        self.assertFalse(s.seen("a/b", 1, "s"))  # a paid discard is not a verdict
+        s.record("a/b", 1, "s", next_try_at=5)
+        self.assertFalse(s.seen("a/b", 1, "s"))  # nor is a retry time
+        self.assertAlmostEqual(s.month_cost(datetime.now()), 0.75)
+
     def test_month_cost_only_current_month(self):
         s = State(self.path)
         now = datetime(2026, 12, 15, 12, 0, 0)

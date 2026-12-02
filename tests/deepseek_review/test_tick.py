@@ -9,6 +9,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 from urllib.parse import unquote
@@ -101,6 +102,7 @@ class Base(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         self.root = root
+        self.clock = 1_700_000_000  # the tick's notion of "now" (Ctx.now), moved by tests
 
     # --- fixtures ------------------------------------------------------------
 
@@ -190,6 +192,7 @@ class Base(unittest.TestCase):
     def tick(self, limit=3):
         ctx = make_ctx()
         self.assertIsNotNone(ctx)
+        ctx.now = lambda: self.clock
         return run_tick(ctx, limit)
 
     def posts(self):
@@ -300,6 +303,7 @@ class ReviewFlow(Base):
         self.assertEqual([o.kind for o in self.tick()], ["retry_later"])
         self.assertEqual(len(self.reviews), 1)
         self.assertNotIn("review_id", self.state().get(REPO, 5, SHA))
+        self.clock += 601  # past the backoff of the failed attempt
         self.assertEqual([o.kind for o in self.tick()], ["skipped_seen"])
         self.assertEqual(len(self.orr.requests), 1)
         self.assertEqual(len(self.review_posts), 1)
@@ -339,6 +343,21 @@ class ReviewFlow(Base):
         self.assertEqual([o.kind for o in self.tick()], ["skipped_seen"])
         self.assertEqual(len(self.checks), 1)
 
+    def test_owed_check_found_on_github_is_recorded_so_it_is_asked_once(self):
+        self.model()
+        self.tick()
+        st = self.state()
+        st._prs[REPO + "#5"][SHA].pop("check_run_id")
+        st._save()
+        runs = lambda: len(self.gh.requests_to("GET", r"/repos/[^/]+/[^/]+/commits/[0-9a-f]+/check-runs"))
+        before = runs()
+        self.assertEqual([o.kind for o in self.tick()], ["skipped_seen"])
+        self.assertEqual(runs(), before + 1)
+        self.assertEqual(self.state().get(REPO, 5, SHA)["check_run_id"], self.checks[0]["id"])
+        self.assertEqual([o.kind for o in self.tick()], ["skipped_seen"])
+        self.assertEqual(runs(), before + 1)  # no repeat of the API call
+        self.assertEqual(len(self.checks), 1)
+
     def test_review_422_retries_with_everything_in_body(self):
         self.review_statuses = [422]
         self.model()
@@ -348,6 +367,13 @@ class ReviewFlow(Base):
         self.assertEqual(self.review_posts[1]["comments"], [])
         self.assertIn("Bad thing", self.review_posts[1]["body"])
         self.assertEqual(self.state().get(REPO, 5, SHA)["review_id"], 900)
+        # the folded body says there is no inline thread, and says it once
+        folded = self.review_posts[1]["body"]
+        self.assertIn("1 must-fix finding, listed at the end of this review.", folded)
+        self.assertNotIn("inline below", folded)
+        self.assertNotIn("reply inline", folded)
+        self.assertEqual(folded.count("so these have no inline thread"), 1)
+        self.assertIn("inline below", self.review_posts[0]["body"])
 
     def test_non_open_pr_discarded(self):
         self.pr_state = "closed"
@@ -377,6 +403,46 @@ class StaleGuard(Base):
         self.assertFalse(self.state().seen(REPO, 5, SHA))  # the refund record is bookkeeping only
         self.assertEqual(self.state().attempts(REPO, 5, SHA), 0)  # the discard refunded its attempt
         self.assertEqual(self.state().get(REPO, 5, SHA)["discard_ready_at"], 1000)
+
+    def test_discarded_calls_are_still_spend(self):
+        self.head_shas = [SHA, OTHER]
+        self.model()
+        self.assertEqual([o.kind for o in self.tick()], ["discarded_stale"])
+        self.assertEqual(self.state().get(REPO, 5, SHA)["cost"], 0.0012)
+        self.assertFalse(self.state().seen(REPO, 5, SHA))
+        self.assertAlmostEqual(self.state().month_cost(datetime.now()), 0.0012)
+        code, out, _ = self.run_main(["status"])
+        self.assertIn("this month: $0.0012", out)
+
+    def test_task_left_ready_discard_is_still_spend(self):
+        self.leave_ready_during_model(1000)
+        self.assertEqual([o.kind for o in self.tick()], ["discarded_stale"])
+        self.assertEqual(self.state().get(REPO, 5, SHA)["cost"], 0.0012)
+        self.assertAlmostEqual(self.state().month_cost(datetime.now()), 0.0012)
+
+    def test_discard_then_review_on_the_same_sha_sums_the_cost(self):
+        self.head_shas = [SHA, OTHER]
+        self.model(n=2)
+        self.assertEqual([o.kind for o in self.tick()], ["discarded_stale"])
+        self.head_shas = [SHA]
+        self.assertEqual([o.kind for o in self.tick()], ["reviewed"])
+        self.assertAlmostEqual(self.state().get(REPO, 5, SHA)["cost"], 0.0024)
+        self.assertAlmostEqual(self.state().month_cost(datetime.now()), 0.0024)
+
+    def test_retry_after_invalid_output_records_both_calls(self):
+        self.orr.responses.append((200, completion("not json", usage=USAGE)))
+        self.model()
+        self.assertEqual([o.kind for o in self.tick()], ["reviewed"])
+        rec = self.state().get(REPO, 5, SHA)
+        self.assertAlmostEqual(rec["cost"], 0.0024)
+        self.assertEqual((rec["tokens_in"], rec["tokens_out"]), (200, 40))
+
+    def test_a_failed_attempt_that_was_paid_is_recorded(self):
+        for _ in range(2):  # invalid output twice: two paid calls, then the error
+            self.orr.responses.append((200, completion("not json", usage=USAGE)))
+        self.assertEqual([o.kind for o in self.tick()], ["retry_later"])
+        self.assertAlmostEqual(self.state().get(REPO, 5, SHA)["cost"], 0.0024)
+        self.assertFalse(self.state().seen(REPO, 5, SHA))
 
     def leave_ready_during_model(self, ready_at):
         """Queue a model reply that flips the task out of ready, as Shepherdr would."""
@@ -492,6 +558,7 @@ class Failures(Base):
         for expect in ("retry_later", "retry_later"):
             self.assertEqual([o.kind for o in self.tick()], [expect])
             self.assertEqual(self.posts(), [])
+            self.clock += 4000  # past either backoff
         self.assertEqual(self.state().attempts(REPO, 5, SHA), 2)
         outs = self.tick()
         self.assertEqual([o.kind for o in outs], ["failed"])
@@ -501,6 +568,78 @@ class Failures(Base):
         n = len(self.orr.requests)
         self.assertEqual([o.kind for o in self.tick()], ["skipped_seen"])
         self.assertEqual(len(self.orr.requests), n)
+
+    def test_backoff_keeps_a_short_outage_from_using_every_attempt(self):
+        t0 = self.clock
+        self.assertEqual([o.kind for o in self.tick()], ["retry_later"])  # model down
+        self.assertEqual(len(self.orr.requests), 1)
+        self.assertEqual(self.state().get(REPO, 5, SHA)["next_try_at"], t0 + 600)
+        self.assertFalse(self.state().seen(REPO, 5, SHA))  # still only bookkeeping
+        n_gh = len(self.gh.requests)
+        for dt in (120, 240, 599):  # the ticks that follow, every two minutes
+            self.clock = t0 + dt
+            outs = self.tick()
+            self.assertEqual([(o.kind, o.detail) for o in outs], [("retry_later", "backoff")])
+        self.assertEqual(len(self.orr.requests), 1)  # no model call
+        self.assertEqual(self.state().attempts(REPO, 5, SHA), 1)  # no attempt used
+        self.assertEqual(self.posts(), [])
+        paths = [r["path"] for r in self.gh.requests[n_gh:]]
+        self.assertFalse([p for p in paths if p.endswith("/reviews") or "/git/trees/" in p])
+        self.assertFalse([p for p in paths if "/pulls/" in p and p.endswith(".diff")])
+        self.clock = t0 + 601
+        self.model()  # the model is back
+        self.assertEqual([o.kind for o in self.tick()], ["reviewed"])
+        self.assertEqual(len(self.orr.requests), 2)
+
+    def test_three_failures_spaced_past_the_backoff_end_in_a_failed_check(self):
+        t0 = self.clock
+        kinds = []
+        for dt in (0, 601, 601 + 3601):
+            self.clock = t0 + dt
+            kinds.append(self.tick()[0].kind)
+        self.assertEqual(kinds, ["retry_later", "retry_later", "failed"])
+        self.assertEqual(len(self.orr.requests), 3)
+        self.assertEqual(self.state().get(REPO, 5, SHA)["attempts"], 3)
+        self.assertEqual(self.post_bodies("check-runs")[0]["external_id"], "skip:failed")
+        self.assertEqual(len(self.post_bodies("check-runs")), 1)
+
+    def test_second_backoff_is_longer(self):
+        t0 = self.clock
+        self.tick()
+        self.clock = t0 + 601
+        self.tick()
+        self.assertEqual(self.state().get(REPO, 5, SHA)["next_try_at"], t0 + 601 + 3600)
+        self.clock = t0 + 601 + 3599
+        self.assertEqual([(o.kind, o.detail) for o in self.tick()], [("retry_later", "backoff")])
+        self.assertEqual(len(self.orr.requests), 2)
+
+    def test_review_post_failure_also_backs_off(self):
+        self.review_statuses = [500]
+        self.model()
+        self.assertEqual([o.kind for o in self.tick()], ["retry_later"])
+        self.assertEqual(self.state().get(REPO, 5, SHA)["next_try_at"], self.clock + 600)
+
+    def test_a_pr_in_backoff_does_not_use_a_slot_of_the_tick_limit(self):
+        (self.tasks / "s1.json").write_text(json.dumps({"tasks": [
+            {"id": 1, "state": "ready", "ready_at": 1000, "pr": {"number": 5, "repo": REPO}},
+            {"id": 2, "state": "ready", "ready_at": 2000, "pr": {"number": 6, "repo": REPO}}]}))
+        self.state().record(REPO, 5, SHA, attempts=1, next_try_at=self.clock + 600)
+        self.model()
+        outs = self.tick(limit=1)
+        self.assertEqual([(o.pr, o.kind) for o in outs], [(5, "retry_later"), (6, "reviewed")])
+
+    def test_dry_run_ignores_the_backoff(self):
+        self.state().record(REPO, 5, SHA, attempts=1, next_try_at=2 ** 40)
+        self.model()
+        code, out, _ = self.run_main(["review", REPO, "5", "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["outcome"], "dry_run")
+        self.assertEqual(len(self.orr.requests), 1)
+        self.assertEqual(self.state().get(REPO, 5, SHA), {"attempts": 1, "next_try_at": 2 ** 40, "ts": mock.ANY})
+
+    def test_dry_run_failure_writes_no_backoff(self):
+        self.run_main(["review", REPO, "5", "--dry-run"])  # the model is down
+        self.assertFalse((self.statedir / "state.json").exists())
 
     def test_non_api_failure_after_model_is_bounded(self):
         self.model(n=3)
@@ -561,6 +700,26 @@ class Failures(Base):
             self.assertIsNone(make_ctx(), pat)
         self.assertIn("config_error", self.log_text())
         self.assertIn("ValueError", self.log_text())
+
+    def test_limits_that_would_fail_later_are_a_config_error(self):
+        for key, bad in (("neighbors", 1), ("neighbors", -1), ("max_rounds", 0), ("max_rounds", -2),
+                         ("budget_tokens", 0), ("budget_tokens", -5)):
+            with self.subTest(key=key, value=bad):
+                self.config = dict(self.config, **{key: bad})
+                self.write_config()
+                self.assertIsNone(make_ctx())
+                code, _, err = self.run_main(["tick"])
+                self.assertNotEqual(code, 0)
+                self.assertNotIn("Traceback", err)
+                self.assertEqual(self.gh.requests, [])
+                self.assertEqual(self.orr.requests, [])
+        self.assertIn("config_error", self.log_text())
+        self.assertIn("ValueError", self.log_text())
+
+    def test_valid_limits_still_pass(self):
+        self.config = dict(self.config, neighbors=0, max_rounds=1, budget_tokens=1)
+        self.write_config()
+        self.assertIsNotNone(make_ctx())
 
     def test_unknown_exception_logs_class_only(self):
         with mock.patch("dsr.tick.review_pr", side_effect=RuntimeError("LEAKY-secret-text")):

@@ -70,7 +70,13 @@ class ModelError(Exception):
 
     The message holds only the kind and the HTTP status. Never the key, a
     response body, or any request content.
+
+    `cost` is what the responses received before the failure already cost
+    (None when none reported a cost): a paid call that was then unusable is
+    still spend, and `ask` attaches it on the way out.
     """
+
+    cost: Optional[float] = None
 
     def __init__(self, kind: str, status: Optional[int] = None):
         msg = "model call failed: %s" % kind
@@ -304,6 +310,13 @@ def _count(v: Any) -> Optional[int]:
     return v
 
 
+def _add(total: Any, part: Any) -> Any:
+    """Sum of the known parts; None while nothing is known."""
+    if part is None:
+        return total
+    return part if total is None else total + part
+
+
 def ask(
     pack: Pack,
     *,
@@ -315,7 +328,13 @@ def ask(
     sha: str,
     timeout: int = 120,
 ) -> ModelResult:
-    """One review call. At most one retry on invalid output; see ModelError."""
+    """One review call. At most one retry on invalid output; see ModelError.
+
+    Cost and tokens are summed over every response received, not only the one
+    that was used: a retry after invalid output, or a json_object fallback after
+    a paid response, are paid calls too. On failure the sum so far is
+    `ModelError.cost`.
+    """
     url = base_url.rstrip("/") + "/chat/completions"
     messages = build_messages(pack, repo, pr, sha)
     schema_format: Dict[str, Any] = {
@@ -325,6 +344,9 @@ def ask(
     response_format = schema_format
     reviewable = {fd.path for fd in pack.reviewable} | set(pack.files)
     invalid_seen = False
+    cost: Optional[float] = None
+    tokens_in: Optional[int] = None
+    tokens_out: Optional[int] = None
     while True:
         payload = {
             "model": model,
@@ -335,6 +357,11 @@ def ask(
         }
         try:
             body = _post(url, api_key, payload, timeout)
+            usage = body.get("usage")
+            usage = usage if isinstance(usage, dict) else {}
+            cost = _add(cost, _cost(usage.get("cost")))
+            tokens_in = _add(tokens_in, _count(usage.get("prompt_tokens")))
+            tokens_out = _add(tokens_out, _count(usage.get("completion_tokens")))
             findings, summary = _parse(_content_json(body), reviewable)
         except ModelError as e:
             if e.kind == "http" and e.status == 400 and response_format is schema_format:
@@ -345,13 +372,8 @@ def ask(
             if e.kind == "invalid_output" and not invalid_seen:
                 invalid_seen = True
                 continue
+            e.cost = cost
             raise
-        usage = body.get("usage")
-        usage = usage if isinstance(usage, dict) else {}
         return ModelResult(
-            findings=findings,
-            summary=summary,
-            cost=_cost(usage.get("cost")),
-            tokens_in=_count(usage.get("prompt_tokens")),
-            tokens_out=_count(usage.get("completion_tokens")),
+            findings=findings, summary=summary, cost=cost, tokens_in=tokens_in, tokens_out=tokens_out
         )

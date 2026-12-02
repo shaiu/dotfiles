@@ -18,7 +18,9 @@ from typing import Any, Dict, Iterator, List, Optional
 LOG_NAME = "log.jsonl"
 LOCK_NAME = "tick.lock"
 # A record holding only these keys means "tried, not yet done" (see State.seen).
-_BOOKKEEPING = {"attempts", "ts", "discard_ready_at"}
+# `cost` is here because a paid discard or a paid failure is spend, not a verdict;
+# `next_try_at` is the retry backoff (epoch seconds) set after a failed attempt.
+_BOOKKEEPING = {"attempts", "ts", "discard_ready_at", "cost", "next_try_at"}
 
 
 def log_event(state_dir: Path, event: Dict[str, Any]) -> None:
@@ -145,6 +147,25 @@ class State:
         assert rec is not None
         rec.update(fields)
         self._save()
+
+    def add_cost(self, repo: str, pr: int, sha: str, amount: Optional[float]) -> Optional[float]:
+        """Add a paid call's cost to this SHA's record; returns the new total.
+
+        Costs of one SHA accumulate (a discarded call, then the call that was
+        reviewed), so `month_cost` and `status` see everything that was paid.
+        An unknown cost (None) adds nothing and creates no record.
+        """
+        if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+            rec = self._rec(repo, pr, sha, False)
+            prev = rec.get("cost") if rec else None
+            return prev if isinstance(prev, (int, float)) and not isinstance(prev, bool) else None
+        rec = self._rec(repo, pr, sha, True)
+        assert rec is not None
+        prev = rec.get("cost")
+        base = prev if isinstance(prev, (int, float)) and not isinstance(prev, bool) else 0.0
+        rec["cost"] = base + amount
+        self._save()
+        return rec["cost"]
 
     def rounds(self, repo: str, pr: int) -> int:
         """How many head SHAs of this PR this Mac recorded as reviewed."""

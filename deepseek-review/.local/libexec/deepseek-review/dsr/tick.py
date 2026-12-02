@@ -11,8 +11,9 @@ import base64
 import binascii
 import json
 import os
+import time
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import Config, Paths, load_config, read_secret
 from .diff import parse_diff
@@ -29,6 +30,11 @@ OPENROUTER_SERVICE = "openrouter-claude-oss"
 APP_SERVICE = "deepseek-review-app"
 STATE_FILE = "state.json"
 MAX_ATTEMPTS = 3
+# Seconds to wait before attempt 2 and attempt 3 of one SHA. A short OpenRouter or
+# GitHub outage must not use every attempt in a few ticks: the tick runs every
+# two minutes, so without this spacing a ~6-minute outage ends in a permanent
+# `skip:failed` check and that head is never reviewed.
+BACKOFF = (600, 3600)
 UNCOUNTED = ("skipped_seen", "discarded_stale")  # do not use up a tick's candidate limit
 
 
@@ -40,6 +46,7 @@ class Ctx:
     openrouter_base: str
     gh: Optional[GitHub] = field(default=None, repr=False)
     openrouter_key: Optional[str] = field(default=None, repr=False)
+    now: Callable[[], float] = time.time  # injectable clock (epoch seconds) for the retry backoff
 
 
 @dataclass
@@ -64,6 +71,11 @@ def _validate(cfg: Config) -> None:
     if not (isinstance(cfg.model, str) and cfg.model):
         raise ValueError("model")
     if not (is_int(cfg.max_rounds) and is_int(cfg.neighbors) and is_int(cfg.budget_tokens)):
+        raise ValueError("limits")
+    # Values that would pass here and then fail on every PR are config errors too:
+    # `build_pack` does not implement neighbour files, and a zero cap or budget
+    # can never review anything.
+    if cfg.neighbors != 0 or cfg.max_rounds < 1 or cfg.budget_tokens <= 0:
         raise ValueError("limits")
     if not (
         isinstance(cfg.deny, dict)
@@ -177,6 +189,15 @@ def review_pr(
     refunded once per `ready_at` (a new Ready is a fresh candidate), so the same
     unchanged Ready that keeps being discarded is still bounded.
 
+    Backoff: a failed attempt stores `next_try_at` (see BACKOFF). Until then a
+    tick returns `retry_later` ("backoff") before any review lookup, model call
+    or attempt, so a short outage cannot use up all attempts. Dry runs have no
+    state and ignore it.
+
+    Spend: every paid call is added to the SHA's `cost` (`State.add_cost`):
+    discards and failed attempts included, so `status` and the month total show
+    what was actually paid.
+
     File kind: the head tree (`gh.tree_modes`) decides which changed files are
     regular files. Symlinks and submodules are withheld; a truncated tree
     withholds everything.
@@ -221,7 +242,15 @@ def review_pr(
 
     def failed(sha: str, err: Exception) -> Outcome:
         detail = _err_detail(err)
-        if state is None or state.attempts(repo, pr, sha) < MAX_ATTEMPTS:
+        if state is not None:
+            state.add_cost(repo, pr, sha, getattr(err, "cost", None))  # a paid, unusable call is spend
+        if state is None:
+            return done(sha, "retry_later", detail=detail)
+        used = state.attempts(repo, pr, sha)
+        if used < MAX_ATTEMPTS:
+            # Space the next attempt out (see BACKOFF); this tick used one attempt.
+            wait = BACKOFF[min(max(used, 1), len(BACKOFF)) - 1]
+            state.record(repo, pr, sha, next_try_at=int(ctx.now()) + wait)
             return done(sha, "retry_later", detail=detail)
         title, summary = check_summary(
             "failed", reason="The review could not be completed (%s)." % getattr(err, "kind", "error"))
@@ -239,14 +268,24 @@ def review_pr(
         rec = state.get(repo, pr, sha) or {}
         title, summary = rec.get("check_title"), rec.get("check_summary")
         if isinstance(title, str) and isinstance(summary, str) and not rec.get("check_run_id"):
-            if not gh.our_check_runs(repo, sha):
+            runs = gh.our_check_runs(repo, sha)
+            if not runs:
                 ext = rec.get("check_external_id")
                 cid = gh.create_check_run(repo, sha, title, summary, ext if isinstance(ext, str) else "review")
                 state.record(repo, pr, sha, check_run_id=cid)
                 return done(sha, "skipped_seen", detail="check recovered")
+            # GitHub already has it (the POST landed, only its id was lost): store the id
+            # so no later tick asks again.
+            found = runs[0].get("id") if isinstance(runs[0], dict) else None
+            if isinstance(found, int) and not isinstance(found, bool):
+                state.record(repo, pr, sha, check_run_id=found)
             return done(sha, "skipped_seen")
         if state.seen(repo, pr, sha) or gh.our_check_runs(repo, sha):
             return done(sha, "skipped_seen")
+        retry_at = rec.get("next_try_at")
+        if isinstance(retry_at, int) and not isinstance(retry_at, bool) and retry_at > ctx.now():
+            # Backing off after a failed attempt: no more GitHub calls, no model call, no attempt used.
+            return done(sha, "retry_later", detail="backoff")
         reviews = gh.our_reviews(repo, pr)
         review_id = next((rid for commit_id, rid in reviews if commit_id == sha), None)
         if review_id is not None:
@@ -337,11 +376,13 @@ def review_pr(
     # 6. stale guard: after the model, immediately before any POST. Nothing is recorded.
     again = gh.pull(repo, pr)
     if again["state"] != "open" or again["head_sha"] != sha:
+        state.add_cost(repo, pr, sha, result.cost)  # the call was paid for, discarded or not
         return done(sha, "discarded_stale", detail="head moved", cost=result.cost)
     if task is not None and not still_ready(ctx.paths.shepherdr_tasks, task):
         # A discard is not a failure (spec §5): give the attempt back, once per
         # picked ready_at, so a new Ready is a fresh candidate but an unchanged
         # one stays bounded.
+        state.add_cost(repo, pr, sha, result.cost)
         rec = state.get(repo, pr, sha) or {}
         if rec.get("discard_ready_at") != task.ready_at:
             state.record(repo, pr, sha, attempts=max(0, state.attempts(repo, pr, sha) - 1),
@@ -351,8 +392,10 @@ def review_pr(
     # 7. the review, then record it at once
     title, summary = check_summary(
         "review", placed=placed, model=cfg.model, cost=result.cost, withheld=pack.withheld)
+    # Adds to what earlier paid calls on this SHA already cost (a discard, a failed attempt).
+    total_cost = state.add_cost(repo, pr, sha, result.cost)
     fields: Dict[str, Any] = dict(
-        kind="review", must_fix=n_must, minor=n_minor, cost=result.cost,
+        kind="review", must_fix=n_must, minor=n_minor, cost=total_cost,
         tokens_in=result.tokens_in, tokens_out=result.tokens_out,
         check_title=title, check_summary=summary, check_external_id="review",
     )
@@ -379,7 +422,8 @@ def _safe_review(ctx: Ctx, t: ReadyTask) -> Tuple[Outcome, bool]:
     sd = ctx.paths.state_dir
     try:
         out = review_pr(ctx, t.repo, t.pr, t)
-        return out, out.kind not in UNCOUNTED
+        # A PR still backing off made no call and must not starve the others of a slot.
+        return out, out.kind not in UNCOUNTED and out.detail != "backoff"
     except (GitHubError, ModelError) as e:
         detail = _err_detail(e)
         log_event(sd, {"event": "pr_error", "repo": t.repo, "pr": t.pr, "error": type(e).__name__,
