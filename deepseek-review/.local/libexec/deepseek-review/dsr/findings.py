@@ -1,9 +1,15 @@
 """Placing findings (inline / off-diff / minor) and rendering them for GitHub.
 
-Everything the model wrote ends up on GitHub, where `@name` notifies a real
-user. Model text is therefore neutralised before it is rendered, and paths
-(which come from the diff, i.e. from the repo) are cleaned so that they cannot
-break out of the code span or line they are shown in.
+Everything the model wrote ends up on GitHub, and the model reads untrusted
+code, so its text can be steered by a prompt-injected diff. Model text is
+therefore defanged before it is rendered (`_defang`): `@name` would notify a
+real user, `![x](url)` / `<img src=...>` would make GitHub's image proxy fetch
+a URL that may carry code the diff told the model to embed, and `owner/repo#12`
+would cross-reference other repos. A zero-width space breaks each of these
+without changing what a reader sees. Paths (which come from the diff, i.e. from
+the repo) are cleaned so that they cannot break out of the code span or line
+they are shown in. Our own markers and fixed text are never passed through the
+defanger.
 """
 from __future__ import annotations
 
@@ -52,9 +58,21 @@ def _cap(text: str, limit: int) -> str:
     return text[: limit - 1] + "…"
 
 
-def _no_mentions(text: str) -> str:
-    """A zero-width space after `@` stops GitHub from notifying anyone."""
-    return str(text).replace("@", "@" + _ZWSP)
+_DEFANG = re.compile(
+    r"\](?=[(\[:])"          # inline link/image, reference link/image, link definition
+    r"|<(?=[A-Za-z/!])"       # raw HTML tag, closing tag, comment
+    r"|#(?=[0-9])"            # #12 and owner/repo#12 cross-references
+    r"|@(?!%s)" % _ZWSP       # mentions (the lookahead keeps this idempotent)
+)
+
+
+def _defang(text: str) -> str:
+    """Model text made inert on GitHub: no mention, link, image, HTML or cross-reference.
+
+    A zero-width space is inserted after the trigger character, so the text
+    reads the same but no longer parses as markup. Applying it twice is a no-op.
+    """
+    return _DEFANG.sub(lambda m: m.group(0) + _ZWSP, str(text))
 
 
 def _one_line(text: str) -> str:
@@ -102,41 +120,56 @@ def place(findings: List[Finding], reviewable: Dict[str, FileDiff], bar: str) ->
 
 
 def inline_comment(f: Finding) -> dict:
-    title = _no_mentions(_one_line(f.title))
+    title = _defang(_one_line(f.title))
     return {
         "path": f.file,
         "line": f.line,
         "side": "RIGHT",
-        "body": "**[%s] %s**\n\n%s" % (_one_line(f.severity), title, _no_mentions(f.body)),
+        "body": "**[%s] %s**\n\n%s" % (_one_line(f.severity), title, _defang(f.body)),
     }
 
 
+_MINOR_NOTE = (
+    "Minor notes are in the `deepseek-review` check; they need no action or reply."
+)
+_REPLY_NOTE = (
+    "For each one, either fix it and reply inline \"Fixed in `<sha>`\", or reply "
+    "inline with one line on why not. "
+)
+_OFF_DIFF_INTRO = (
+    "Not on a changed line, so these have no inline thread. "
+    "For each, either fix it or say why not, in one PR comment:"
+)
+
+
 def review_body(placed: Placed, sha: str) -> str:
-    n = placed.must_fix_count
+    """The review's top-level text (spec §5).
+
+    The header must be true for the shape of this review: findings with an inline
+    thread (the spec sentence tells the author to reply there), findings listed
+    only here (no thread to reply to, so the list says where to answer), or both.
+    A 422 fold puts every finding in `off_diff`, which is the second shape.
+    """
+    n, n_off = placed.must_fix_count, len(placed.off_diff)
     noun = "finding" if n == 1 else "findings"
-    text = (
-        "DeepSeek second-opinion review of `%s`: %d must-fix %s, inline below. "
-        "For each one, either fix it and reply inline \"Fixed in `<sha>`\", or reply "
-        "inline with one line on why not. Minor notes are in the `deepseek-review` "
-        "check; they need no action or reply." % (_path(sha)[:7], n, noun)
-    )
+    head = "DeepSeek second-opinion review of `%s`: %d must-fix %s" % (_path(sha)[:7], n, noun)
+    if not n_off:
+        text = "%s, inline below. %s%s" % (head, _REPLY_NOTE, _MINOR_NOTE)
+    elif placed.inline:
+        text = "%s: %d inline below, %d listed at the end of this review. %s%s" % (
+            head, len(placed.inline), n_off, _REPLY_NOTE, _MINOR_NOTE)
+    else:
+        text = "%s, listed at the end of this review. %s" % (head, _MINOR_NOTE)
     if placed.off_diff:
-        lines = [
-            "",
-            "",
-            "These could not be attached to a changed line:",
-            "",
-            "These have no inline thread: reply to the ones listed here in a PR comment.",
-            "",
-        ]
+        lines = ["", "", _OFF_DIFF_INTRO, ""]
         for f in placed.off_diff:
             lines.append(
                 "- %s — [%s] %s: %s"
                 % (
                     _code("%s:%s" % (f.file, f.line)),
                     _one_line(f.severity),
-                    _no_mentions(_one_line(f.title)),
-                    _no_mentions(f.body),
+                    _defang(_one_line(f.title)),
+                    _defang(f.body),
                 )
             )
         text += "\n".join(lines)
@@ -163,15 +196,15 @@ def check_summary(
     if kind not in KINDS:
         raise ValueError("unknown check kind: %r" % (kind,))
     if kind != "review":
-        text = _no_mentions(_one_line(reason)) if reason else _DEFAULT_REASON[kind]
+        text = _defang(_one_line(reason)) if reason else _DEFAULT_REASON[kind]
         if kind == "failed" and detail:
-            text += "\n\nDetail: " + _no_mentions(_cap(_one_line(detail), DETAIL_MAX))
+            text += "\n\nDetail: " + _defang(_cap(_one_line(detail), DETAIL_MAX))
         return _TITLES[kind], text + "\n\n" + marker(kind)
 
     placed = placed if placed is not None else Placed()
     title = "%d must-fix, %d minor" % (placed.must_fix_count, len(placed.minor))
     lines = [
-        "Model: %s" % (_no_mentions(_one_line(model)) if model else "unknown"),
+        "Model: %s" % (_defang(_one_line(model)) if model else "unknown"),
         "Cost: %s" % _cost_text(cost),
         "Must-fix: %d (%d inline, %d in the review body)"
         % (placed.must_fix_count, len(placed.inline), len(placed.off_diff)),
@@ -185,7 +218,7 @@ def check_summary(
                 % (
                     _code("%s:%s" % (f.file, f.line)),
                     _one_line(f.severity),
-                    _no_mentions(_one_line(f.title)),
+                    _defang(_one_line(f.title)),
                 )
             )
     paths = list(withheld)
