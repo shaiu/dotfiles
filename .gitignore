@@ -8,3 +8,7 @@ Brewfile.lock.json
 
 # claude-oss package lives under .local (the *.local rule targets files like .zshrc.local)
 !claude-oss/.local/
+
+# deepseek-review package lives under .local too
+!deepseek-review/.local/
+__pycache__/

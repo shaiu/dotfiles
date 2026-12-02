@@ -1,0 +1,10 @@
+{
+  "model": "deepseek/deepseek-v4.1-flash-1017",
+  "max_rounds": 2,
+  "neighbors": 0,
+  "budget_tokens": 120000,
+  "enabled": true,
+  "deny": {
+    "shaiu/ausie": ["agent/template/**", "**/test-fixtures/**"]
+  }
+}
