@@ -68,6 +68,10 @@ done
 echo "==> Installing deepseek-review LaunchAgent..."
 bash "$DOTFILES_DIR/launchd/install-deepseek-review.sh" "$DOTFILES_DIR/launchd/com.shaiungar.deepseek-review.plist.in"
 
+# Claude Code Herdr resume hook: copied (not stowed) and registered in ~/.claude/settings.json
+echo "==> Installing Claude Code herdr-resume hook..."
+bash "$DOTFILES_DIR/claude/install-herdr-resume.sh"
+
 # Install Homebrew packages
 if [ -f "$DOTFILES_DIR/Brewfile" ]; then
   echo "==> Installing Homebrew packages from Brewfile..."
