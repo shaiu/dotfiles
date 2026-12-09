@@ -25,6 +25,7 @@ import tempfile
 from datetime import date
 
 TOOL_CAP = 2000        # characters kept from each tool call and each tool output
+TEXT_CAP = 20_000      # characters kept from one USER/ASSISTANT text (a huge paste)
 # Tokens per character, measured with Haiku 5.5 on real transcripts (2026-12-09):
 # English text 0.42 (2.4 chars a token), Hebrew 0.83 (1.2 chars a token). Rounded
 # up, so the estimate runs 6-18% over the real count, also on mixed text.
@@ -120,7 +121,7 @@ def _entries(records):
             if kind == "text":
                 body = REMINDER.sub("", block.get("text") or "").strip()
                 if body:
-                    yield "%s: %s" % (who, _defang(body))
+                    yield "%s: %s" % (who, _defang(_clip(body, TEXT_CAP)))
             elif kind == "tool_use":
                 yield "TOOL CALL %s: %s" % (block.get("name"),
                                             _defang(_clip(block.get("input"), TOOL_CAP)))
@@ -231,8 +232,6 @@ def run(transcript, cwd, claude="claude", today=None):
     root, in_git = _project_root(cwd)
     folder = os.path.join(root, ".handoff")
     os.makedirs(folder, exist_ok=True)
-    if in_git:
-        _exclude_handoff(root)
     stem = os.path.join(folder, "HANDOFF-%s-%s" % (today or date.today().isoformat(), session[:8]))
     path, n = stem + ".md", 1
     while os.path.exists(path):  # a second note the same day keeps the first
@@ -242,6 +241,11 @@ def run(transcript, cwd, claude="claude", today=None):
         f.write(HEADER % session + "\n\n")
         f.write("<!-- %d input tokens, $%.3f -->\n\n" % (tokens, cost))
         f.write(note.strip() + "\n")
+    if in_git:  # best effort: the paid-for note is already on disk
+        try:
+            _exclude_handoff(root)
+        except Exception:
+            pass
     return {"path": path, "input_tokens": tokens, "cost": cost}
 
 
@@ -251,7 +255,7 @@ def main(argv):
         return 2
     try:
         note = run(argv[1], argv[2] if len(argv) == 3 else os.getcwd())
-    except (RuntimeError, OSError) as e:
+    except Exception as e:
         sys.stderr.write("cheap-handoff failed: %s\n" % e)
         return 1
     print("%s  (%d input tokens, $%.3f)" % (note["path"], note["input_tokens"], note["cost"]))

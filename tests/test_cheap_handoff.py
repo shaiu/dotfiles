@@ -132,6 +132,18 @@ class Extract(Fixture):
         self.assertLessEqual(mod.est_tokens(out), 20_000)
         self.assertIn("THE TASK", out)
 
+    def test_a_huge_last_paste_does_not_empty_the_tail(self):
+        records = [user("THE TASK")]
+        records += [reply(text("middle %04d " % i + "x" * 900)) for i in range(100)]
+        records += [user("THE LATEST STATE"), user("PASTE " + "y" * 500_000)]
+        self.write(*records)
+        mod = load()
+        out = mod.extract(self.transcript, budget=40_000)
+        self.assertLessEqual(mod.est_tokens(out), 40_000)
+        self.assertIn("THE LATEST STATE", out)
+        self.assertIn("PASTE", out)
+        self.assertIn("chars cut", out)
+
     def test_over_budget_keeps_head_and_tail(self):
         records = [user("THE TASK")]
         records += [reply(text("middle %04d " % i + "x" * 900)) for i in range(400)]
@@ -212,6 +224,15 @@ class Run(Fixture):
         status = subprocess.run(["git", "-C", root, "status", "--porcelain"],
                                 capture_output=True, text=True).stdout
         self.assertEqual(status, "")
+
+    def test_note_is_kept_when_the_git_exclude_step_fails(self):
+        self.write(user("x"), reply(text("ok")))
+        claude, _ = self.fake_claude()
+        root = self.project()
+        with open(os.path.join(root, ".git", "info", "exclude"), "wb") as f:
+            f.write(b"\xff\xfe not utf-8\n")
+        note = load().run(self.transcript, root, claude=claude, today="2026-12-09")
+        self.assertTrue(os.path.isfile(note["path"]))
 
     def test_works_outside_git(self):
         self.write(user("x"), reply(text("ok")))
