@@ -77,7 +77,12 @@ def est_tokens(s):
 
 def _clip(s, cap):
     s = s if isinstance(s, str) else json.dumps(s, ensure_ascii=False)
-    return s if len(s) <= cap else s[:cap] + " [... %d chars cut]" % (len(s) - cap)
+    if len(s) <= cap:
+        return s
+    # Keep both ends: a paste often carries its ask, and a tool output its error, at the bottom.
+    head = cap // 2
+    tail = cap - head
+    return "%s [... %d chars cut ...] %s" % (s[:head], len(s) - cap, s[-tail:])
 
 
 def _fence(s):

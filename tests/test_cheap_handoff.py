@@ -144,6 +144,14 @@ class Extract(Fixture):
         self.assertIn("PASTE", out)
         self.assertIn("chars cut", out)
 
+    def test_a_clipped_paste_keeps_the_ask_at_its_bottom(self):
+        self.write(user("THE TASK"),
+                   user("LOG START " + "y" * 500_000 + " THE ASK AT THE BOTTOM"))
+        out = load().extract(self.transcript, budget=40_000)
+        self.assertIn("LOG START", out)
+        self.assertIn("THE ASK AT THE BOTTOM", out)
+        self.assertIn("chars cut", out)
+
     def test_over_budget_keeps_head_and_tail(self):
         records = [user("THE TASK")]
         records += [reply(text("middle %04d " % i + "x" * 900)) for i in range(400)]
