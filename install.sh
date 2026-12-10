@@ -72,6 +72,10 @@ bash "$DOTFILES_DIR/launchd/install-deepseek-review.sh" "$DOTFILES_DIR/launchd/c
 echo "==> Installing Claude Code herdr-resume hook..."
 bash "$DOTFILES_DIR/claude/install-herdr-resume.sh"
 
+# Claude Code idle-cache-guard hook: blocks one prompt that would re-write an expired, tall cache
+echo "==> Installing Claude Code idle-cache-guard hook..."
+bash "$DOTFILES_DIR/claude/install-idle-cache-guard.sh"
+
 # Install Homebrew packages
 if [ -f "$DOTFILES_DIR/Brewfile" ]; then
   echo "==> Installing Homebrew packages from Brewfile..."
