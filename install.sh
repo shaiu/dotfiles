@@ -72,6 +72,10 @@ bash "$DOTFILES_DIR/launchd/install-deepseek-review.sh" "$DOTFILES_DIR/launchd/c
 echo "==> Installing Claude Code herdr-resume hook..."
 bash "$DOTFILES_DIR/claude/install-herdr-resume.sh"
 
+# Claude Code sub-agents hook: labels the Herdr terminal with the sub-agents it runs (space-tree shows them)
+echo "==> Installing Claude Code claude-subagents hook..."
+bash "$DOTFILES_DIR/claude/install-claude-subagents.sh"
+
 # Claude Code idle-cache-guard hook: blocks one prompt that would re-write an expired, tall cache
 echo "==> Installing Claude Code idle-cache-guard hook..."
 bash "$DOTFILES_DIR/claude/install-idle-cache-guard.sh"

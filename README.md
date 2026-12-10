@@ -31,7 +31,7 @@ cd ~/dotfiles
 | `zed` | Zed editor settings and keymap |
 | `claude-oss` | Wrapper that runs Claude Code on an open model for allow-listed repos |
 | `deepseek-review` | DeepSeek PR reviewer run by launchd (see below) |
-| `claude` | Claude Code hook that tells Herdr how to resume a session after a reboot (installed by `claude/install-herdr-resume.sh`, not stowed) |
+| `claude` | Claude Code hooks, copied and registered rather than stowed: one tells Herdr how to resume a session after a reboot (`claude/install-herdr-resume.sh`); one labels the Herdr terminal with the sub-agents it runs, for the space-tree sidebar (`claude/install-claude-subagents.sh`) |
 
 ## Selective Install
 
